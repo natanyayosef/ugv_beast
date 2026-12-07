@@ -1,0 +1,8 @@
+ugv-env/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+*.save
+*.log
+templates/pictures/photo*
+templates/videos/video*

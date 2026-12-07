@@ -1,0 +1,421 @@
+{
+  "thresholds": {
+    "clear_min": 0.9,
+    "suspicious": 0.58,
+    "blocked": 0.25
+  },
+  "raw_data": {
+    "clear_path": [
+      {
+        "efficiency": 1.3515548818420655,
+        "front_dist": 1.315,
+        "timestamp": 1765533082.335229
+      },
+      {
+        "efficiency": 1.0663770821396663,
+        "front_dist": 1.133,
+        "timestamp": 1765533085.1443574
+      },
+      {
+        "efficiency": 1.3428034606787473,
+        "front_dist": 0.915,
+        "timestamp": 1765533087.3374305
+      },
+      {
+        "efficiency": 1.0615482167074184,
+        "front_dist": 1.093,
+        "timestamp": 1765533137.0010824
+      },
+      {
+        "efficiency": 1.238916046224308,
+        "front_dist": 10.0,
+        "timestamp": 1765533139.2337513
+      },
+      {
+        "efficiency": 1.1994548497623836,
+        "front_dist": 0.622,
+        "timestamp": 1765533143.9328415
+      },
+      {
+        "efficiency": 1.193493795953563,
+        "front_dist": 0.409,
+        "timestamp": 1765533145.9907734
+      },
+      {
+        "efficiency": 1.16385868454669,
+        "front_dist": 0.185,
+        "timestamp": 1765533149.8362017
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 1.594,
+        "timestamp": 1765533246.2321143
+      },
+      {
+        "efficiency": 1.3418948603280823,
+        "front_dist": 1.384,
+        "timestamp": 1765533249.206114
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 1.225,
+        "timestamp": 1765533252.3083193
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 0.962,
+        "timestamp": 1765533254.246828
+      },
+      {
+        "efficiency": 1.8500883457387225,
+        "front_dist": 0.752,
+        "timestamp": 1765533257.9425933
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 0.61,
+        "timestamp": 1765533261.0417285
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 0.35,
+        "timestamp": 1765533263.239428
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 0.196,
+        "timestamp": 1765533267.36655
+      }
+    ],
+    "soft_block": [],
+    "hard_block": [],
+    "pillow_chair": [
+      {
+        "efficiency": 0.9975456973638415,
+        "front_dist": 0.211,
+        "timestamp": 1765532802.041812
+      },
+      {
+        "efficiency": 0.9773307502183048,
+        "front_dist": 0.111,
+        "timestamp": 1765532804.2338865
+      },
+      {
+        "efficiency": 0.7355643347203009,
+        "front_dist": 10.0,
+        "timestamp": 1765532806.9626365
+      },
+      {
+        "efficiency": 0.13078720982696215,
+        "front_dist": 10.0,
+        "timestamp": 1765532810.6499584
+      },
+      {
+        "efficiency": 0.019789163146428115,
+        "front_dist": 10.0,
+        "timestamp": 1765532815.9585657
+      },
+      {
+        "efficiency": 0.0015674640344139575,
+        "front_dist": 10.0,
+        "timestamp": 1765532818.966
+      },
+      {
+        "efficiency": 0.00423157227817535,
+        "front_dist": 10.0,
+        "timestamp": 1765532822.8451169
+      },
+      {
+        "efficiency": 1.2576664190502191,
+        "front_dist": 10.0,
+        "timestamp": 1765533466.342148
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 10.0,
+        "timestamp": 1765533468.237835
+      },
+      {
+        "efficiency": 0.4694819836796127,
+        "front_dist": 10.0,
+        "timestamp": 1765533471.290226
+      },
+      {
+        "efficiency": 0.0606617893942212,
+        "front_dist": 10.0,
+        "timestamp": 1765533473.8036764
+      },
+      {
+        "efficiency": 0.24138279220827386,
+        "front_dist": 10.0,
+        "timestamp": 1765533475.4902382
+      },
+      {
+        "efficiency": 1.348755500416537,
+        "front_dist": 10.0,
+        "timestamp": 1765533483.339009
+      },
+      {
+        "efficiency": 0.765323463936844,
+        "front_dist": 10.0,
+        "timestamp": 1765533490.9864218
+      }
+    ],
+    "robot_vaccum_docking_station": [
+      {
+        "efficiency": 1.170705689673444,
+        "front_dist": 0.441,
+        "timestamp": 1765532936.6333117
+      },
+      {
+        "efficiency": 1.0800146051851178,
+        "front_dist": 0.347,
+        "timestamp": 1765532938.8468301
+      },
+      {
+        "efficiency": 0.591714285322414,
+        "front_dist": 10.0,
+        "timestamp": 1765532941.1369963
+      },
+      {
+        "efficiency": 0.03639526582630276,
+        "front_dist": 0.325,
+        "timestamp": 1765532944.9381328
+      },
+      {
+        "efficiency": 0.02158796538097988,
+        "front_dist": 0.325,
+        "timestamp": 1765532947.1489048
+      },
+      {
+        "efficiency": 0.016238008409905365,
+        "front_dist": 0.324,
+        "timestamp": 1765532951.2364972
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 10.0,
+        "timestamp": 1765533319.348682
+      },
+      {
+        "efficiency": 1.476567371159191,
+        "front_dist": 10.0,
+        "timestamp": 1765533323.1338763
+      },
+      {
+        "efficiency": 0.6213111860220873,
+        "front_dist": 0.321,
+        "timestamp": 1765533328.4559443
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 0.322,
+        "timestamp": 1765533330.5557117
+      },
+      {
+        "efficiency": 0.6221026781343683,
+        "front_dist": 10.0,
+        "timestamp": 1765533334.234457
+      }
+    ],
+    "low_stand_support": [
+      {
+        "efficiency": 0.15984936966384997,
+        "front_dist": 1.135,
+        "timestamp": 1765533556.993991
+      },
+      {
+        "efficiency": 0.13869782979128187,
+        "front_dist": 1.165,
+        "timestamp": 1765533559.144547
+      },
+      {
+        "efficiency": 0.08318213242811727,
+        "front_dist": 1.131,
+        "timestamp": 1765533561.3335588
+      },
+      {
+        "efficiency": 0.040695196796005306,
+        "front_dist": 10.0,
+        "timestamp": 1765533565.3366752
+      },
+      {
+        "efficiency": 0.02381981202247629,
+        "front_dist": 1.121,
+        "timestamp": 1765533569.4369273
+      },
+      {
+        "efficiency": 0.06993000259116167,
+        "front_dist": 1.127,
+        "timestamp": 1765533572.635662
+      },
+      {
+        "efficiency": 0.1680010494724562,
+        "front_dist": 1.118,
+        "timestamp": 1765533574.6416059
+      },
+      {
+        "efficiency": 0.07684609174793679,
+        "front_dist": 1.091,
+        "timestamp": 1765533577.993705
+      },
+      {
+        "efficiency": 0.12236898488998553,
+        "front_dist": 1.129,
+        "timestamp": 1765533592.6475093
+      },
+      {
+        "efficiency": 0.10993257889307938,
+        "front_dist": 1.127,
+        "timestamp": 1765533596.2602696
+      },
+      {
+        "efficiency": 0.07662651725634241,
+        "front_dist": 10.0,
+        "timestamp": 1765533598.4336898
+      },
+      {
+        "efficiency": 0.02780817374480756,
+        "front_dist": 1.093,
+        "timestamp": 1765533602.3151085
+      }
+    ],
+    "low_chair_support": [
+      {
+        "efficiency": 2.0,
+        "front_dist": 0.601,
+        "timestamp": 1765533985.9505231
+      },
+      {
+        "efficiency": 1.6299466457733123,
+        "front_dist": 0.6,
+        "timestamp": 1765533988.3508468
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 0.6,
+        "timestamp": 1765533989.9583156
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 0.598,
+        "timestamp": 1765533991.554821
+      },
+      {
+        "efficiency": 0.8039938630945759,
+        "front_dist": 0.596,
+        "timestamp": 1765533994.850353
+      },
+      {
+        "efficiency": 1.2604518717180544,
+        "front_dist": 0.595,
+        "timestamp": 1765533998.4499989
+      },
+      {
+        "efficiency": 0.19079218926837335,
+        "front_dist": 0.594,
+        "timestamp": 1765534000.9609826
+      },
+      {
+        "efficiency": 1.6627620679454302,
+        "front_dist": 0.594,
+        "timestamp": 1765534003.73435
+      },
+      {
+        "efficiency": 0.9549275823599492,
+        "front_dist": 10.0,
+        "timestamp": 1765534005.654141
+      },
+      {
+        "efficiency": 0.4621523796984399,
+        "front_dist": 0.593,
+        "timestamp": 1765534009.849095
+      }
+    ],
+    "low_table_leg_support": [
+      {
+        "efficiency": 2.0,
+        "front_dist": 10.0,
+        "timestamp": 1765534047.8010795
+      },
+      {
+        "efficiency": 0.8172314145327221,
+        "front_dist": 0.127,
+        "timestamp": 1765534053.0522285
+      },
+      {
+        "efficiency": 0.10885279733353376,
+        "front_dist": 0.127,
+        "timestamp": 1765534054.662818
+      },
+      {
+        "efficiency": 2.0,
+        "front_dist": 0.124,
+        "timestamp": 1765534056.5507324
+      },
+      {
+        "efficiency": 1.6782232486394335,
+        "front_dist": 0.123,
+        "timestamp": 1765534059.5526683
+      },
+      {
+        "efficiency": 0.09988757759920372,
+        "front_dist": 0.124,
+        "timestamp": 1765534063.2552164
+      },
+      {
+        "efficiency": 0.201444989503394,
+        "front_dist": 0.123,
+        "timestamp": 1765534064.8472044
+      },
+      {
+        "efficiency": 0.2648088757772368,
+        "front_dist": 0.122,
+        "timestamp": 1765534066.6500704
+      },
+      {
+        "efficiency": 0.09929676870790219,
+        "front_dist": 0.121,
+        "timestamp": 1765534070.2451718
+      },
+      {
+        "efficiency": 0.34683603667950735,
+        "front_dist": 10.0,
+        "timestamp": 1765534071.8487823
+      }
+    ]
+  },
+  "obstacle_categories": {
+    "soft_block": "soft",
+    "hard_block": "hard",
+    "clear_path": "clear",
+    "pillow_chair": "soft",
+    "robot_vaccum_docking_station": "hard",
+    "low_stand_support": "hard",
+    "low_chair_support": "hard",
+    "low_table_leg_support": "hard"
+  },
+  "avoidance_profiles": {
+    "default": {"shape": "flat", "extra_margin": 0.0, "min_turn_deg": 45, "backup_mult": 1.0},
+    "pillow_chair": {"shape": "round", "extra_margin": 0.15, "min_turn_deg": 60, "backup_mult": 1.5},
+    "robot_vaccum_docking_station": {"shape": "flat", "extra_margin": 0.05, "min_turn_deg": 45, "backup_mult": 1.0},
+    "low_stand_support": {"shape": "thin", "extra_margin": 0.0, "min_turn_deg": 30, "backup_mult": 1.0},
+    "low_chair_support": {"shape": "thin", "extra_margin": 0.0, "min_turn_deg": 30, "backup_mult": 1.0},
+    "low_table_leg_support": {"shape": "thin", "extra_margin": 0.0, "min_turn_deg": 30, "backup_mult": 1.0}
+  },
+  "metadata": {
+    "robot_id": "ugv_beast",
+    "calibrated_at": "2025-12-12 12:11:58",
+    "samples_collected": 73,
+    "obstacles_calibrated": [
+      "clear_path",
+      "soft_block",
+      "hard_block",
+      "pillow_chair",
+      "robot_vaccum_docking_station",
+      "low_stand_support",
+      "low_chair_support",
+      "low_table_leg_support"
+    ]
+  }
+}

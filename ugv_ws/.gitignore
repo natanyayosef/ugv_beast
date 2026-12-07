@@ -1,0 +1,9 @@
+build/
+install/
+log/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+*.log
+*.bag
+*.db3

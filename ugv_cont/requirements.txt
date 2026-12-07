@@ -1,0 +1,5 @@
+setuptools<80
+pyserial
+flask
+mediapipe
+requests

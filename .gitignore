@@ -1,0 +1,32 @@
+# Virtual environments
+ugv_rpi/ugv-env/
+.venv/
+venv/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+
+# Autonomous navigation session outputs & logs
+ugv_cont/mission/outputs/
+*.log
+*.bag
+*.db3
+
+# ROS 2 colcon build artifacts
+ugv_ws/build/
+ugv_ws/install/
+ugv_ws/log/
+build/
+install/
+log/
+
+# Camera captured photos & videos (keep 0-byte UI placeholders)
+ugv_rpi/templates/pictures/photo*
+ugv_rpi/templates/videos/video*
+
+# Editor, Jupyter & local AI tool metadata
+.ipynb_checkpoints/
+*.save
+*~
+.claude/
