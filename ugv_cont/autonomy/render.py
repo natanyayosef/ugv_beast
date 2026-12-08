@@ -124,11 +124,25 @@ def _draw_poly3d(img: np.ndarray, cam: Camera, pts3: np.ndarray, color, thicknes
     if cv2 is None:
         return
     h, w = img.shape[:2]
-    u, v, z, _ = project(pts3, cam, w, h)
-    if np.any(z <= 0.05):
-        return
-    poly = np.stack([u, v], axis=1).round().astype(np.int32).reshape(-1, 1, 2)
-    cv2.polylines(img, [poly], closed, color, thickness, cv2.LINE_AA)
+    near = 0.05
+    pts3 = np.asarray(pts3, dtype=np.float64)
+    if closed:
+        pts3 = np.vstack([pts3, pts3[:1]])
+    R = _look_at(cam)
+    pc = (pts3 - cam.eye) @ R.T
+    # Clip every segment against the near plane instead of dropping lines that pass behind the camera
+    for a, b in zip(pc[:-1], pc[1:]):
+        if a[2] < near and b[2] < near:
+            continue
+        if a[2] < near or b[2] < near:
+            t = (near - a[2]) / (b[2] - a[2])
+            cut = a + t * (b - a)
+            a, b = (cut, b) if a[2] < near else (a, cut)
+        seg = np.stack([a, b]) @ R + cam.eye  # back to world for project()
+        u, v, _, _ = project(seg, cam, w, h)
+        p1 = (int(np.clip(round(u[0]), -10000, 10000)), int(np.clip(round(v[0]), -10000, 10000)))
+        p2 = (int(np.clip(round(u[1]), -10000, 10000)), int(np.clip(round(v[1]), -10000, 10000)))
+        cv2.line(img, p1, p2, color, thickness, cv2.LINE_AA)
 
 
 def draw_floor_grid(img: np.ndarray, cam: Camera, center: np.ndarray, half: float = 4.0, step: float = 1.0) -> None:
@@ -240,6 +254,30 @@ def grid_to_rgb(data: np.ndarray, info: GridInfo) -> np.ndarray:
     mid = (g >= 35) & (g < 65)
     img[mid] = (100, 116, 139)
     return img[::-1].copy()
+
+
+def grid_wall_points(data: np.ndarray, info: GridInfo, height: float = 0.5, z_step: float = 0.05,
+                     max_cells: int = 40000) -> Tuple[np.ndarray, np.ndarray]:
+    """Extrudes occupied lidar-map cells into low 3D walls, so the 3D views show the lidar map
+    even where the OAK has not added anything (or when it is not running)."""
+    g = data.reshape(info.height, info.width)
+    rows, cols = np.nonzero(g >= 65)
+    if rows.size == 0:
+        return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8)
+    if rows.size > max_cells:
+        sel = np.linspace(0, rows.size - 1, max_cells).astype(int)
+        rows, cols = rows[sel], cols[sel]
+    x = info.origin_x + (cols + 0.5) * info.resolution
+    y = info.origin_y + (rows + 0.5) * info.resolution
+    zs = np.arange(z_step / 2, height, z_step)
+    n = x.size
+    pts = np.empty((n * zs.size, 3), np.float32)
+    pts[:, 0] = np.repeat(x, zs.size)
+    pts[:, 1] = np.repeat(y, zs.size)
+    pts[:, 2] = np.tile(zs, n)
+    t = (pts[:, 2] / height)[:, None]  # darker at the floor, lighter at the top
+    colors = ((1 - t) * np.array([70, 85, 110]) + t * np.array([170, 185, 210])).astype(np.uint8)
+    return pts, colors
 
 
 def world_to_px(x: float, y: float, info: GridInfo, scale: int) -> Tuple[int, int]:

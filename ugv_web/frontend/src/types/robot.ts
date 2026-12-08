@@ -141,6 +141,7 @@ export interface AutonomyStatus {
   active_mission?: string | null;
   /** Live data from ugv_autonomy_node (present when connected) */
   nav?: NavState;
+  explore?: ExploreState | null;
   map_info?: MapInfo | null;
   /** Lidar points in the robot frame [x forward, y left] (meters) */
   scan_xy?: Array<[number, number]>;
@@ -170,6 +171,19 @@ export interface NavState {
   message?: string;
   current_wp?: number | null;
   total_wp?: number;
+  exploring?: boolean;
+}
+
+export interface ExploreState {
+  active: boolean;
+  started: number | null;
+  deadline: number | null;
+  reached: number;
+  failed: number;
+  frontiers: number | null;
+  phase: string;
+  saved_as: string | null;
+  return_home?: boolean;
 }
 
 export interface MapInfo {

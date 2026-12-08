@@ -42,6 +42,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import render as R  # noqa: E402
 from voxel_map import VoxelMap, depth_to_points, quat_to_matrix, transform_points  # noqa: E402
+from explore import find_frontiers  # noqa: E402
 
 import rclpy  # noqa: E402
 from rclpy.action import ActionClient  # noqa: E402
@@ -205,6 +206,17 @@ def make_cloud(points: np.ndarray, frame_id: str, stamp) -> PointCloud2:
     return msg
 
 
+def load_saved_grid(d: Path):
+    """Saved map dir -> (occupancy data, GridInfo) from map.pgm + map.yaml, or None."""
+    if not (d / "map.pgm").exists() or not (d / "map.yaml").exists():
+        return None
+    img, _, _ = R.read_pgm(d / "map.pgm")
+    yaml_txt = (d / "map.yaml").read_text(encoding="utf-8")
+    res = float(re.search(r"resolution:\s*([-\d.eE]+)", yaml_txt).group(1))
+    ox, oy = [float(v) for v in re.search(r"origin:\s*\[([^\]]+)\]", yaml_txt).group(1).split(",")[:2]]
+    return R.pgm_to_grid(img), R.GridInfo(img.shape[1], img.shape[0], res, ox, oy)
+
+
 # ------------------------------------------------------------------------------------------------
 # Main node
 # ------------------------------------------------------------------------------------------------
@@ -240,13 +252,18 @@ class AutonomyNode(Node):
         self.oak_restart_after = time.time() + 3.0
         self._view_cache: Dict[str, Tuple[float, bytes]] = {}
         self._oak_jpeg_cache: Tuple[int, bytes] = (0, b"")
+        self._walls_cache: Tuple[int, np.ndarray, np.ndarray] = (0, np.zeros((0, 3), np.float32),
+                                                                  np.zeros((0, 3), np.uint8))
 
         # navigation state
         self.nav: Dict[str, Any] = {"state": "idle", "goal": None, "patrol": False, "loops": 0,
                                     "distance_remaining": None, "message": "", "current_wp": None,
-                                    "total_wp": 0}
+                                    "total_wp": 0, "exploring": False}
         self._goal_handle = None
         self._nav_seq = 0  # invalidates callbacks of superseded goals
+        # autonomous exploration (frontier-based) state
+        self.explore: Dict[str, Any] = {"active": False, "started": None, "deadline": None, "reached": 0,
+                                        "failed": 0, "frontiers": None, "phase": "", "saved_as": None}
 
         # TF
         self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=15))
@@ -540,7 +557,7 @@ class AutonomyNode(Node):
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
         try:
             (d / "preview_iso.jpg").write_bytes(self.render_overview("iso", 0, 640, 360, None, voxels=voxels,
-                                                                    robot=False))
+                                                                    robot=False, grid=grid))
             img, _ = R.render_map2d(data, info, target_px=480)
             (d / "preview_2d.jpg").write_bytes(R.encode_jpeg(img, 80))
         except Exception as exc:
@@ -566,11 +583,7 @@ class AutonomyNode(Node):
             return {"ok": False, "message": "המפה לא נמצאה"}
         meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
         voxels = VoxelMap.load(d / "voxels.npz") if (d / "voxels.npz").exists() else VoxelMap(VOXEL_SIZE)
-        img, _, _ = R.read_pgm(d / "map.pgm")
-        yaml_txt = (d / "map.yaml").read_text(encoding="utf-8")
-        res = float(re.search(r"resolution:\s*([-\d.eE]+)", yaml_txt).group(1))
-        ox, oy = [float(v) for v in re.search(r"origin:\s*\[([^\]]+)\]", yaml_txt).group(1).split(",")[:2]]
-        grid = (R.pgm_to_grid(img), R.GridInfo(img.shape[1], img.shape[0], res, ox, oy))
+        grid = load_saved_grid(d)
 
         self._stop_nav()
         self.procs.stop("slam", patterns=["slam_toolbox"])
@@ -756,9 +769,164 @@ class AutonomyNode(Node):
             if self.nav["state"] in ("starting", "navigating"):
                 self.nav.update(state="canceled", message=reason)
             self.nav["patrol"] = False
+            self.nav["exploring"] = False
+            if self.explore["active"]:
+                self.explore.update(active=False, phase="stopped")
         return {"ok": True, "message": reason}
 
+    # ---------------------------------------------------------------- autonomous exploration
+    def explore_start(self, max_minutes: float, return_home: bool, save_name: Optional[str]) -> Dict[str, Any]:
+        """Drive to frontiers (edges of the unknown) until the map is complete or time runs out.
+        Obstacles: lidar + OAK depth in the Nav2 costmaps; stuck/failed goals are blacklisted."""
+        with self.lock:
+            mode = self.mode
+        if mode != "mapping":
+            return {"ok": False, "message": "חקירה אוטומטית עובדת רק במצב מיפוי. התחל 'מיפוי חדש' קודם."}
+        if self.nav_to_pose is None:
+            return {"ok": False, "message": "Nav2 לא זמין בקונטיינר"}
+        self._nav_seq += 1
+        seq = self._nav_seq
+        now = time.time()
+        max_minutes = max(1.0, min(120.0, float(max_minutes)))
+        with self.lock:
+            self.explore = {"active": True, "started": now, "deadline": now + max_minutes * 60, "reached": 0,
+                            "failed": 0, "frontiers": None, "phase": "starting", "saved_as": None,
+                            "return_home": bool(return_home),
+                            "save_name": None if save_name is None else save_name.strip()}
+        self._set_nav(state="starting", goal=None, patrol=False, loops=0, distance_remaining=None,
+                      current_wp=None, total_wp=0, exploring=True, message="מתחיל חקירה אוטומטית...")
+        if not self.oak_wanted or not ProcessManager.any_running("__node:=oak"):
+            threading.Thread(target=self.start_oak, daemon=True).start()
+        threading.Thread(target=self._explore_loop, args=(seq,), daemon=True, name="explore").start()
+        return {"ok": True, "message": f"חקירה אוטומטית התחילה (עד {max_minutes:.0f} דקות)"}
+
+    def _explore_set(self, **kw) -> None:
+        with self.lock:
+            self.explore.update(kw)
+
+    def _nav_blocking(self, seq: int, x: float, y: float, yaw: float, timeout: float,
+                      stall_sec: float = 25.0) -> str:
+        """Sends one NavigateToPose goal and waits. Returns succeeded|failed|stuck|timeout|canceled."""
+        goal = NavigateToPose.Goal()
+        goal.pose = self._pose_msg(x, y, yaw)
+        progress = {"best": None, "t": time.time()}
+
+        def feedback(fb):
+            if seq != self._nav_seq:
+                return
+            d = float(fb.feedback.distance_remaining)
+            if d <= 0.01:  # not planned yet
+                return
+            self._set_nav(distance_remaining=round(d, 2))
+            if progress["best"] is None or d < progress["best"] - 0.1:
+                progress["best"], progress["t"] = d, time.time()
+
+        fut = self.nav_to_pose.send_goal_async(goal, feedback_callback=feedback)
+        t0 = time.time()
+        while not fut.done():
+            if seq != self._nav_seq or time.time() - t0 > 10:
+                return "canceled" if seq != self._nav_seq else "failed"
+            time.sleep(0.1)
+        handle = fut.result()
+        if not handle.accepted:
+            return "failed"
+        self._goal_handle = handle
+        res_fut = handle.get_result_async()
+        t0 = progress["t"] = time.time()
+        while not res_fut.done():
+            if seq != self._nav_seq:
+                return "canceled"
+            now = time.time()
+            if now - t0 > timeout or now - progress["t"] > stall_sec:
+                handle.cancel_goal_async()
+                time.sleep(0.5)
+                return "timeout" if now - t0 > timeout else "stuck"
+            time.sleep(0.2)
+        self._goal_handle = None
+        status = res_fut.result().status
+        return {4: "succeeded", 5: "canceled"}.get(status, "failed")
+
+    def _explore_loop(self, seq: int) -> None:
+        try:
+            self._set_nav(state="starting", message="מפעיל את Nav2 (עד ~30 שניות)")
+            if not self._ensure_nav(self.nav_to_pose):
+                self._set_nav(state="failed", exploring=False, message="Nav2 לא עלה. בדוק /tmp/ugv_nav.log")
+                self._explore_set(active=False, phase="failed")
+                return
+            blacklist: List[Tuple[float, float]] = []
+            empty_rounds = 0
+            while seq == self._nav_seq and time.time() < self.explore["deadline"]:
+                pose = self.robot_pose()
+                with self.lock:
+                    grid = self.grid
+                if pose is None or grid is None:
+                    self._set_nav(message="ממתין למפה ולמיקום...")
+                    time.sleep(1.0)
+                    continue
+                data, info = grid
+                frontiers = find_frontiers(data, info.width, info.height, info.resolution, info.origin_x,
+                                           info.origin_y, (pose[0], pose[1]), blacklist=blacklist)
+                self._explore_set(frontiers=len(frontiers))
+                if not frontiers:
+                    empty_rounds += 1
+                    if empty_rounds >= 3:  # map stable and nothing left to explore
+                        break
+                    self._set_nav(state="navigating", message="מחפש אזורים לא ממופים...")
+                    time.sleep(2.5)  # let SLAM integrate the latest scans
+                    continue
+                empty_rounds = 0
+                f = frontiers[0]
+                yaw = math.atan2(f.y - pose[1], f.x - pose[0])
+                self._explore_set(phase="driving")
+                self._set_nav(state="navigating", goal=[round(f.x, 2), round(f.y, 2)],
+                              message=f"נוסע לגבול לא ממופה ({f.distance:.1f} מ', נותרו {len(frontiers)} אזורים)")
+                result = self._nav_blocking(seq, f.x, f.y, yaw, timeout=max(45.0, f.distance * 25))
+                if result == "canceled" or seq != self._nav_seq:
+                    return
+                if result == "succeeded":
+                    with self.lock:
+                        self.explore["reached"] += 1
+                else:
+                    blacklist.append((f.x, f.y))
+                    with self.lock:
+                        self.explore["failed"] += 1
+                    log(f"explore: goal ({f.x:.2f},{f.y:.2f}) {result} -> blacklisted")
+                time.sleep(0.5)
+
+            if seq != self._nav_seq:
+                return
+            timed_out = time.time() >= self.explore["deadline"]
+            done_msg = "הזמן המוקצב לחקירה הסתיים" if timed_out else "המיפוי הושלם - לא נשארו אזורים לא ממופים"
+            if self.explore.get("return_home"):
+                self._explore_set(phase="returning")
+                self._set_nav(state="navigating", goal=[0.0, 0.0], message=done_msg + ". חוזר לנקודת המוצא...")
+                self._nav_blocking(seq, 0.0, 0.0, 0.0, timeout=180.0)
+                if seq != self._nav_seq:
+                    return
+            saved = None
+            if self.explore.get("save_name") is not None:
+                name = self.explore.get("save_name") or time.strftime("explore_%Y%m%d_%H%M")
+                res = self.save_map(name)
+                saved = res.get("id") if res.get("ok") else None
+            self._explore_set(active=False, phase="done", saved_as=saved)
+            self._set_nav(state="succeeded", exploring=False, goal=None, distance_remaining=None,
+                          message=done_msg + (f". נשמר בשם '{saved}'" if saved else ""))
+        except Exception as exc:
+            self._error(f"explore: {exc}")
+            traceback.print_exc()
+            self._explore_set(active=False, phase="failed")
+            self._set_nav(state="failed", exploring=False, message=f"החקירה נעצרה בשגיאה: {exc}")
+
     # ---------------------------------------------------------------- rendering
+    def _walls(self, grid) -> Tuple[np.ndarray, np.ndarray]:
+        """3D walls extruded from the lidar map (cached per map update)."""
+        if grid is None:
+            return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8)
+        key = id(grid)
+        if self._walls_cache[0] != key:
+            self._walls_cache = (key, *R.grid_wall_points(grid[0], grid[1], z_step=self.voxels.voxel_size))
+        return self._walls_cache[1], self._walls_cache[2]
+
     def render_chase(self, w: int, h: int, zmax: Optional[float]) -> bytes:
         pose = self.robot_pose()
         with self.lock:
@@ -766,6 +934,10 @@ class AutonomyNode(Node):
             live = self.live_points
             scan = self.scan_map_xy.copy()
             plan = self.plan_xy.copy()
+            grid = self.grid
+        wall_pts, wall_cols = self._walls(grid)
+        pts = np.concatenate([wall_pts, pts])
+        cols = np.concatenate([wall_cols, cols])
         if live is not None and live[0].shape[0]:
             pts = np.concatenate([pts, live[0]])
             cols = np.concatenate([cols, live[1]])
@@ -777,19 +949,26 @@ class AutonomyNode(Node):
                             robot=(x, y, yaw) if pose else None, scan_xy=scan, path_xy=plan,
                             grid_center=np.array([x, y, 0.0]))
         if pose is None:
-            self._stamp(img, "אין מיקום (TF map->base_footprint)")
+            self._stamp(img, "no pose (TF map->base_footprint)")
         return R.encode_jpeg(img, 75)
 
     def render_overview(self, view: str, az: float, w: int, h: int, zmax: Optional[float],
-                        voxels: Optional[VoxelMap] = None, robot: bool = True) -> bytes:
+                        voxels: Optional[VoxelMap] = None, robot: bool = True, grid=None) -> bytes:
         with self.lock:
             vm = voxels or self.voxels
             pts, cols = vm.points(min_hits=2 if len(vm) > 20000 else 1, z_max=zmax)
             plan = self.plan_xy.copy()
+            if voxels is None and grid is None:
+                grid = self.grid
+        if grid is not None:
+            wall_pts, wall_cols = (self._walls(grid) if grid is self.grid
+                                   else R.grid_wall_points(grid[0], grid[1], z_step=vm.voxel_size))
+            pts = np.concatenate([wall_pts, pts])
+            cols = np.concatenate([wall_cols, cols])
         pose = self.robot_pose() if robot else None
         if pts.shape[0] == 0:
             img = R._background(w, h)
-            self._stamp(img, "המודל התלת-ממדי ריק - סע עם הרובוט כשהמצלמה פועלת")
+            self._stamp(img, "empty model - drive the robot with SLAM / OAK running")
             return R.encode_jpeg(img, 80)
         bmin, bmax = pts.min(axis=0), pts.max(axis=0)
         cam = R.overview_camera(bmin.copy(), bmax.copy(), view, az, w, h)
@@ -844,6 +1023,7 @@ class AutonomyNode(Node):
                 "voxel_size": self.voxels.voxel_size,
                 "waypoints": self.waypoints,
                 "nav": nav,
+                "explore": {k: v for k, v in self.explore.items() if k != "save_name"},
                 "scan_xy": np.round(self.scan_base_xy, 2).tolist(),
                 "errors": list(self.errors),
             }
@@ -883,6 +1063,9 @@ class AutonomyNode(Node):
             return self.goto(f("x"), f("y"), None if yaw is None else math.radians(float(yaw)))
         if a == "follow":
             return self.follow(body.get("points") or self.waypoints, bool(body.get("loop", False)))
+        if a == "explore":
+            return self.explore_start(f("max_minutes", 15.0), bool(body.get("return_home", True)),
+                                      str(body.get("name", "")) if body.get("auto_save", True) else None)
         if a == "cancel":
             return self.cancel_navigation(str(body.get("reason", "הניווט בוטל")))
         if a == "set_initial_pose":
@@ -970,12 +1153,13 @@ def make_handler(node: AutonomyNode):
                         if view == "chase":
                             jpg = node.render_chase(w, h, zmax)
                         else:
-                            vm = None
+                            vm, grid = None, None
                             if q.get("map"):
-                                p = MAPS_DIR / safe_name(q["map"]) / "voxels.npz"
-                                vm = VoxelMap.load(p) if p.exists() else None
+                                d = MAPS_DIR / safe_name(q["map"])
+                                vm = VoxelMap.load(d / "voxels.npz") if (d / "voxels.npz").exists() else VoxelMap(VOXEL_SIZE)
+                                grid = load_saved_grid(d)
                             jpg = node.render_overview("top" if view == "top" else "iso", float(q.get("az", 0)),
-                                                       w, h, zmax, voxels=vm, robot=vm is None)
+                                                       w, h, zmax, voxels=vm, robot=vm is None, grid=grid)
                     finally:
                         node.render_lock.release()
                     return self._send(200, jpg, "image/jpeg")

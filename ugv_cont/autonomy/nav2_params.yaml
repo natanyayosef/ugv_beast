@@ -166,8 +166,10 @@ local_costmap:
           data_type: "PointCloud2"
           min_obstacle_height: 0.06
           max_obstacle_height: 0.45
-          clearing: false
+          clearing: true
           marking: true
+          raytrace_max_range: 3.0
+          raytrace_min_range: 0.2
           obstacle_max_range: 2.5
           obstacle_min_range: 0.2
           observation_persistence: 0.0
@@ -196,7 +198,18 @@ global_costmap:
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
-        observation_sources: scan
+        observation_sources: scan oak
+        oak:
+          topic: /oak/obstacle_points
+          data_type: "PointCloud2"
+          min_obstacle_height: 0.06
+          max_obstacle_height: 0.45
+          clearing: true
+          marking: true
+          obstacle_max_range: 2.5
+          obstacle_min_range: 0.2
+          raytrace_max_range: 3.0
+          raytrace_min_range: 0.2
         scan:
           topic: /scan
           data_type: "LaserScan"

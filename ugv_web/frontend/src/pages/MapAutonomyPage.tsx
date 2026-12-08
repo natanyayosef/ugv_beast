@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Box,
   Compass,
@@ -14,6 +14,7 @@ import {
   Play,
   Plus,
   Radar,
+  ScanSearch,
   Repeat,
   RotateCcw,
   RotateCw,
@@ -82,6 +83,16 @@ export const MapAutonomyPage: React.FC = () => {
   const [mapName, setMapName] = useState('');
   const [pendingPose, setPendingPose] = useState<{ x: number; y: number } | null>(null);
   const [radarRange, setRadarRange] = useState(4);
+  const [exploreMin, setExploreMin] = useState('15');
+  const [exploreHome, setExploreHome] = useState(true);
+  const [exploreSave, setExploreSave] = useState(true);
+  const [, forceTick] = useState(0);
+  const exploring = !!status.explore?.active;
+  useEffect(() => {
+    if (!exploring) return;
+    const id = window.setInterval(() => forceTick((t) => t + 1), 15000); // refresh "minutes left"
+    return () => window.clearInterval(id);
+  }, [exploring]);
 
   const connected = status.connected;
   const nav = status.nav || { state: 'idle' as const };
@@ -432,9 +443,86 @@ export const MapAutonomyPage: React.FC = () => {
             )}
           </section>
 
-          {/* 2. Navigation */}
+          {/* 2. Autonomous exploration (self-mapping) */}
           <section className="field">
-            <span className="field__label">2. ניווט אוטונומי</span>
+            <span className="field__label">2. חקירה ומיפוי אוטומטי</span>
+            {status.explore?.active ? (
+              <div className="card card--compact card--elevated" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span className="badge badge--action">
+                    <ScanSearch size={14} strokeWidth={1.75} /> חוקר
+                  </span>
+                  {status.explore.deadline && (
+                    <span className="type-caption num-tabular">
+                      נותרו <bdi>{Math.max(0, Math.round((status.explore.deadline * 1000 - Date.now()) / 60000))}</bdi> דק'
+                    </span>
+                  )}
+                </div>
+                <span className="type-caption">
+                  יעדים שהושגו: <bdi>{status.explore.reached}</bdi>
+                  {status.explore.failed > 0 && <> • דולגו: <bdi>{status.explore.failed}</bdi></>}
+                  {status.explore.frontiers != null && <> • אזורים פתוחים: <bdi>{status.explore.frontiers}</bdi></>}
+                </span>
+                <button type="button" className="btn btn--danger-outline btn--full" style={{ minHeight: 48 }} onClick={() => run({ action: 'cancel', reason: 'החקירה נעצרה ע"י המפעיל' })}>
+                  <Square size={18} strokeWidth={2} /> עצור חקירה
+                </button>
+              </div>
+            ) : (
+              <>
+                <p className="field__hint" style={{ marginBlockStart: 0 }}>
+                  הרובוט נוסע לבד לקצה האזור הלא ממופה, עד שהמפה שלמה. הלידר ומצלמת העומק משמשים לעקיפת מכשולים;
+                  יעד שלא מצליח להגיע אליו מדולג. אפשר לעצור בכל רגע (גם ב-E-Stop או בג'ויסטיק).
+                </p>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <label className="type-caption" htmlFor="explore-min">
+                    זמן מרבי (דקות)
+                  </label>
+                  <input
+                    id="explore-min"
+                    className="input"
+                    inputMode="numeric"
+                    style={{ inlineSize: 70 }}
+                    value={exploreMin}
+                    onChange={(e) => setExploreMin(e.target.value.replace(/[^0-9]/g, ''))}
+                  />
+                </div>
+                <label className="type-caption" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input type="checkbox" checked={exploreHome} onChange={(e) => setExploreHome(e.target.checked)} />
+                  לחזור לנקודת המוצא בסוף
+                </label>
+                <label className="type-caption" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input type="checkbox" checked={exploreSave} onChange={(e) => setExploreSave(e.target.checked)} />
+                  לשמור את המפה אוטומטית בסוף{mapName ? ` בשם "${mapName}"` : ''}
+                </label>
+                <button
+                  type="button"
+                  className="btn btn--primary btn--full"
+                  style={{ minHeight: 48 }}
+                  disabled={!canDrive || navActive || mapMode !== 'mapping'}
+                  title={mapMode !== 'mapping' ? 'זמין רק במצב מיפוי - לחץ "מיפוי חדש"' : undefined}
+                  onClick={() => {
+                    autonomyStore.setStageView('map2d');
+                    run({
+                      action: 'explore',
+                      max_minutes: Number(exploreMin) || 15,
+                      return_home: exploreHome,
+                      auto_save: exploreSave,
+                      name: mapName,
+                    });
+                  }}
+                >
+                  <ScanSearch size={18} strokeWidth={2} /> התחל חקירה אוטומטית
+                </button>
+                {mapMode !== 'mapping' && connected && (
+                  <p className="field__hint">חקירה זמינה במצב מיפוי. לחץ "מיפוי חדש" למעלה.</p>
+                )}
+              </>
+            )}
+          </section>
+
+          {/* 3. Navigation */}
+          <section className="field">
+            <span className="field__label">3. ניווט לנקודות וסיור</span>
             <div className="segmented segmented--full" role="radiogroup" aria-label="פעולת לחיצה על המפה">
               <button type="button" className={`segmented__btn ${tool === 'goal' ? 'segmented__btn--active' : ''}`} onClick={() => selectTool('goal')}>
                 <Flag size={15} strokeWidth={1.75} /> יעד
@@ -516,7 +604,7 @@ export const MapAutonomyPage: React.FC = () => {
                   מצב ניווט
                 </span>
                 <span className={`badge ${navActive ? 'badge--action' : nav.state === 'failed' ? 'badge--danger' : nav.state === 'succeeded' ? 'badge--success' : 'badge--neutral'}`}>
-                  {nav.patrol && navActive ? `סיור • סבב ${(nav.loops ?? 0) + 1}` : NAV_LABELS[nav.state] ?? nav.state}
+                  {nav.exploring && navActive ? 'חקירה' : nav.patrol && navActive ? `סיור • סבב ${(nav.loops ?? 0) + 1}` : NAV_LABELS[nav.state] ?? nav.state}
                 </span>
               </div>
               {nav.message && <span className="type-caption">{nav.message}</span>}
@@ -537,7 +625,7 @@ export const MapAutonomyPage: React.FC = () => {
             </div>
           </section>
 
-          {/* 3. Services */}
+          {/* 4. Services */}
           <section className="card card--compact card--elevated" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
             <span className="type-caption" style={{ fontWeight: 600 }}>
               סטטוס מערכות

@@ -23,13 +23,15 @@ AUTONOMY_URL = os.environ.get("UGV_AUTONOMY_URL", "http://127.0.0.1:5812")
 POLL_SEC = 0.5
 STALE_SEC = 3.0
 
-MOTION_ACTIONS = {"goto", "follow", "nav_start"}
+MOTION_ACTIONS = {"goto", "follow", "nav_start", "explore"}
 ALLOWED_ACTIONS = {
     "start_mapping", "save_map", "load_map", "delete_map", "goto", "follow", "cancel",
-    "set_initial_pose", "set_waypoints", "nav_start", "nav_stop", "oak_start", "oak_stop", "clear_3d",
+    "set_initial_pose", "set_waypoints", "explore", "nav_start", "nav_stop", "oak_start", "oak_stop", "clear_3d",
 }
 
 MISSIONS = [
+    {"id": "explore", "name": "חקירה ומיפוי אוטומטי", "description": "הרובוט נוסע לבד לקצוות האזור הלא ממופה עד שהמפה שלמה, "
+     "ונמנע ממכשולים בעזרת הלידר ומצלמת העומק.", "default_duration_sec": 900, "enabled": True},
     {"id": "goto_goal", "name": "ניווט לנקודה", "description": "לחץ על המפה כדי לבחור יעד. Nav2 מתכנן מסלול עוקף מכשולים.",
      "default_duration_sec": 0, "enabled": True},
     {"id": "waypoints", "name": "מסלול נקודות ציון", "description": "סמן כמה נקודות על המפה והרובוט יעבור בהן לפי הסדר.",
@@ -215,10 +217,11 @@ class AutonomyService:
         nav_state = nav.get("state", "idle")
         active_mission = None
         if nav_state in ("starting", "navigating"):
-            active_mission = "patrol" if nav.get("patrol") else ("waypoints" if nav.get("total_wp") else "goto_goal")
+            active_mission = ("explore" if nav.get("exploring") else "patrol" if nav.get("patrol")
+                              else "waypoints" if nav.get("total_wp") else "goto_goal")
         labels = {"mapping": "ממפה", "localization": f"ניווט במפה: {st.get('active_map') or ''}", "idle": "ממתין"}
         if nav_state == "navigating":
-            label = "סיור פעיל" if nav.get("patrol") else "בניווט"
+            label = "חקירה אוטומטית" if nav.get("exploring") else "סיור פעיל" if nav.get("patrol") else "בניווט"
         else:
             label = labels.get(mode, mode)
 
@@ -235,6 +238,7 @@ class AutonomyService:
             "available_missions": MISSIONS,
             "active_mission": active_mission,
             "nav": nav,
+            "explore": st.get("explore"),
             "map_info": st.get("map_info"),
             "voxels": st.get("voxels", 0),
             "active_map": st.get("active_map"),
