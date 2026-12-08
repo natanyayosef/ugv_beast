@@ -971,6 +971,27 @@ h1, h2, h3, h4, p {
   font-weight: 600;
 }
 
+.drive-hud__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 36px;
+  block-size: 36px;
+  margin-inline: -4px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #EEF2F7;
+  cursor: pointer;
+}
+.drive-hud__icon-btn:active {
+  background: rgba(255, 255, 255, 0.14);
+}
+.drive-hud__icon-btn:disabled {
+  cursor: progress;
+}
+
 /* Physical thumb positions in Landscape HUD (direction: ltr so Right Thumb = Right side!) */
 .drive-hud__thumbs {
   direction: ltr;

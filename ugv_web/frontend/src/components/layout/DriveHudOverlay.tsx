@@ -8,7 +8,7 @@
  * - Top HUD Bar (72% dark scrim): Status pill, Exit to Portrait, Accessible D-Pad toggle, E-Stop
  */
 import React, { useState } from 'react';
-import { Camera, Lightbulb, Minimize2, OctagonAlert, RotateCcw, SlidersHorizontal } from 'lucide-react';
+import { Camera, Lightbulb, Minimize2, OctagonAlert, RefreshCw, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { apiClient } from '../../services/apiClient';
 import { TOUCH_GIMBAL_STEP, TOUCH_GIMBAL_SPEED, wsClient } from '../../services/wsClient';
 import { cameraStore, useCameraStore } from '../../stores/cameraStore';
@@ -29,6 +29,7 @@ export const DriveHudOverlay: React.FC<DriveHudOverlayProps> = ({ onExitHud }) =
   const { wsConnected, telemetry, estop } = useTelemetryStore();
   const { controlInputMode } = useUiStore();
   const [pipMode, setPipMode] = useState<'map' | 'bottom'>('map');
+  const [restartingCam, setRestartingCam] = useState(false);
 
   const driveDisabled = !wsConnected || estop.estop_active;
 
@@ -42,6 +43,23 @@ export const DriveHudOverlay: React.FC<DriveHudOverlayProps> = ({ onExitHud }) =
         kind: 'warning',
         message: err instanceof Error ? err.message : 'שגיאה בצילום',
       });
+    }
+  };
+
+  const handleRestartCamera = async () => {
+    if (primaryCamera === 'thermal') return;
+    setRestartingCam(true);
+    try {
+      const res = await apiClient.reconnectCamera(primaryCamera);
+      cameraStore.bumpStreamNonce();
+      uiStore.addToast({ kind: res.connected ? 'success' : 'warning', message: res.message });
+    } catch (err) {
+      uiStore.addToast({
+        kind: 'warning',
+        message: err instanceof Error ? err.message : 'הפעלת המצלמה מחדש נכשלה.',
+      });
+    } finally {
+      setRestartingCam(false);
     }
   };
 
@@ -81,6 +99,22 @@ export const DriveHudOverlay: React.FC<DriveHudOverlayProps> = ({ onExitHud }) =
             <option value="bottom" style={{ color: '#0F172A' }}>תחתונה</option>
             <option value="thermal" style={{ color: '#0F172A' }}>טרמית (עתידי)</option>
           </select>
+          {primaryCamera !== 'thermal' && (
+            <button
+              type="button"
+              className="drive-hud__icon-btn"
+              title="הפעל מחדש את המצלמה"
+              aria-label="הפעל מחדש את המצלמה"
+              disabled={restartingCam}
+              onClick={handleRestartCamera}
+            >
+              <RefreshCw
+                size={18}
+                strokeWidth={1.75}
+                className={restartingCam ? 'camera-restart-btn__icon--spin' : undefined}
+              />
+            </button>
+          )}
         </div>
 
         {/* Center: Exit HUD + WCAG 2.5.7 Input Mode Switch */}
