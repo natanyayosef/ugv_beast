@@ -1,8 +1,9 @@
 """Singleton service container initializing hardware bridges once per server process."""
 from services.audio_service import AudioService
-from services.autonomy_stub import AutonomyFutureService
+from services.autonomy_service import AutonomyService
 from services.camera_manager import CameraManager
 from services.estop_service import EStopService
+from services.ros_link import RosLink
 from services.rpi_bridge import RpiBridge
 
 
@@ -11,8 +12,13 @@ class ServiceRegistry:
         self.rpi = RpiBridge()
         self.cameras = CameraManager(self.rpi)
         self.audio = AudioService()
-        self.autonomy = AutonomyFutureService()
         self.estop = EStopService(self.rpi, lambda: self.cameras)
+        # Sole-owner link: ESP32 feedback -> ROS2, ROS2 cmd_vel -> ESP32 (through the E-Stop / manual-override gate)
+        self.ros = RosLink(self.rpi, self.estop)
+        # Mapping / 3D / Nav2 gateway to ugv_autonomy_node (cancels navigation on E-Stop)
+        self.autonomy = AutonomyService(self.ros, self.estop)
+        # Bottom camera: while ROS runs the OAK driver, frames come from ROS instead of direct depthai
+        self.cameras.set_ros_oak_source(self.autonomy.ros_owns_oak, self.autonomy.oak_jpeg)
 
 
 registry = ServiceRegistry()

@@ -1,37 +1,160 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  Box,
   Compass,
   Crosshair,
   Eye,
+  Flag,
+  Home,
   Info,
-  Layers,
+  Map as MapIcon,
+  MapPin,
   Minimize2,
   Minus,
   Play,
   Plus,
+  Radar,
+  Repeat,
+  RotateCcw,
+  RotateCw,
+  Route,
+  Save,
+  Square,
+  Trash2,
+  Video,
 } from 'lucide-react';
 import { CameraViewport } from '../components/cameras/CameraViewport';
-import { SlamMapCanvas } from '../components/map/SlamMapCanvas';
-import { autonomyStore, useAutonomyStore } from '../stores/autonomyStore';
+import { Full3DView, LidarRadar, Live3DView, Map2DView } from '../components/map/AutonomyViews';
+import { apiClient } from '../services/apiClient';
+import { autonomyStore, useAutonomyStore, type MapTool, type StageView } from '../stores/autonomyStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { uiStore } from '../stores/uiStore';
+
+const STAGE_TABS: Array<{ id: StageView; label: string; icon: React.ReactNode }> = [
+  { id: 'map2d', label: 'מפה 2D', icon: <MapIcon size={16} strokeWidth={1.75} /> },
+  { id: 'live3d', label: 'תלת-ממד חי', icon: <Video size={16} strokeWidth={1.75} /> },
+  { id: 'full3d', label: 'מודל מלא', icon: <Box size={16} strokeWidth={1.75} /> },
+  { id: 'radar', label: 'לידר', icon: <Radar size={16} strokeWidth={1.75} /> },
+];
+
+const NAV_LABELS: Record<string, string> = {
+  idle: 'ממתין',
+  starting: 'מתחיל...',
+  navigating: 'בנסיעה',
+  succeeded: 'הגיע',
+  failed: 'נכשל',
+  canceled: 'בוטל',
+};
+
+const badgeFor = (s: string) =>
+  s === 'ok' ? 'badge--success' : s === 'warning' ? 'badge--warning' : s === 'error' ? 'badge--danger' : 'badge--neutral';
+
+async function run(body: { action: string } & Record<string, unknown>, okToast = true): Promise<boolean> {
+  autonomyStore.setBusy(true);
+  try {
+    const res = await apiClient.autonomyAction(body);
+    if (okToast) uiStore.addToast({ kind: res.ok ? 'success' : 'warning', message: res.message });
+    return res.ok;
+  } catch (e) {
+    uiStore.addToast({ kind: 'danger', message: e instanceof Error ? e.message : String(e) });
+    return false;
+  } finally {
+    autonomyStore.setBusy(false);
+  }
+}
 
 export const MapAutonomyPage: React.FC = () => {
   const {
     status,
     mapZoom,
-    layers,
-    selectedMapMode,
-    selectedMissionId,
-    durationMin,
+    panX,
+    panY,
     previewGoal,
     pipMinimized,
+    stageView,
+    tool,
+    draftWaypoints,
+    full3d,
+    pipCamera,
+    busy,
   } = useAutonomyStore();
-  const { telemetry } = useTelemetryStore();
+  const { estop } = useTelemetryStore();
+  const [mapName, setMapName] = useState('');
+  const [pendingPose, setPendingPose] = useState<{ x: number; y: number } | null>(null);
+  const [radarRange, setRadarRange] = useState(4);
 
-  const selectedMission =
-    status.available_missions.find((m) => m.id === selectedMissionId) ||
-    status.available_missions[0];
+  const connected = status.connected;
+  const nav = status.nav || { state: 'idle' as const };
+  const navActive = nav.state === 'starting' || nav.state === 'navigating';
+  const mapMode = status.map_mode || 'idle';
+  const localization = mapMode === 'localization';
+  const estopActive = estop.estop_active;
+  const canDrive = connected && !estopActive && !busy;
+
+  const onPick = (p: { x: number; y: number }) => {
+    if (tool === 'goal') autonomyStore.setPreviewGoal(p);
+    else if (tool === 'waypoint') autonomyStore.addWaypoint(p);
+    else if (tool === 'initpose') {
+      if (!pendingPose) {
+        setPendingPose(p);
+        uiStore.addToast({ kind: 'info', message: 'עכשיו לחץ על נקודה שאליה הרובוט מסתכל (כיוון)' });
+      } else {
+        const yaw = (Math.atan2(p.y - pendingPose.y, p.x - pendingPose.x) * 180) / Math.PI;
+        run({ action: 'set_initial_pose', x: pendingPose.x, y: pendingPose.y, yaw_deg: yaw });
+        setPendingPose(null);
+        autonomyStore.setTool('goal');
+      }
+    }
+  };
+
+  const selectTool = (t: MapTool) => {
+    setPendingPose(null);
+    autonomyStore.setTool(t);
+    autonomyStore.setStageView('map2d');
+  };
+
+  const saveWaypoints = () =>
+    run({ action: 'set_waypoints', points: draftWaypoints.map((p) => [p.x, p.y]) });
+
+  const startRoute = async (loop: boolean) => {
+    if (draftWaypoints.length === 0) {
+      uiStore.addToast({ kind: 'warning', message: 'סמן קודם נקודות ציון על המפה' });
+      return;
+    }
+    const points = draftWaypoints.map((p) => [p.x, p.y]);
+    await run({ action: 'set_waypoints', points }, false);
+    run({ action: 'follow', points, loop });
+  };
+
+  const newMapping = () =>
+    uiStore.openConfirm({
+      title: 'להתחיל מיפוי חדש?',
+      description: 'המפה הנוכחית שלא נשמרה (2D ותלת-ממד) תימחק. מפות שמורות לא מושפעות.',
+      confirmLabel: 'התחל מיפוי חדש',
+      danger: true,
+      onConfirm: () => {
+        autonomyStore.clearWaypoints();
+        autonomyStore.setPreviewGoal(null);
+        run({ action: 'start_mapping', reset: true });
+      },
+    });
+
+  const deleteMap = (id: string, name: string) =>
+    uiStore.openConfirm({
+      title: `למחוק את המפה "${name}"?`,
+      description: 'המפה הדו-ממדית, המודל התלת-ממדי ונקודות הציון שלה יימחקו לצמיתות.',
+      confirmLabel: 'מחק',
+      danger: true,
+      onConfirm: () => {
+        run({ action: 'delete_map', id });
+      },
+    });
+
+  const loadMap = (id: string) => {
+    autonomyStore.setPreviewGoal(null);
+    autonomyStore.setStageView('map2d');
+    run({ action: 'load_map', id });
+  };
 
   return (
     <>
@@ -39,102 +162,158 @@ export const MapAutonomyPage: React.FC = () => {
         <div>
           <h1 className="type-title">מפה ואוטונומיה</h1>
           <p className="type-caption" style={{ color: 'var(--sys-text-secondary)' }}>
-            תצוגת 2D SLAM, סריקת LiDAR וניהול משימות ניווט אוטונומיות
+            מיפוי לידר + מצלמת עומק, מודל תלת-ממדי, ניווט לנקודות וסיור במפה שמורה
           </p>
         </div>
-        <span className="badge badge--neutral">
+        <span className={`badge ${connected ? (navActive ? 'badge--action' : 'badge--success') : 'badge--neutral'}`}>
           <Compass size={15} strokeWidth={1.75} />
           <span>{status.status_label}</span>
         </span>
       </div>
 
-      {/* Calm Informational Standby Banner (Unconnected per user scope) */}
-      <div className="alert-banner alert-banner--info" style={{ borderRadius: 'var(--ref-radius-md)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <Info size={20} strokeWidth={1.75} />
-          <span>{status.notice}</span>
+      {!connected && (
+        <div className="alert-banner alert-banner--info" style={{ borderRadius: 'var(--ref-radius-md)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <Info size={20} strokeWidth={1.75} />
+            <span>{status.notice || 'מתחבר למערכת המיפוי...'}</span>
+          </div>
         </div>
-        <button
-          type="button"
-          className="btn btn--secondary"
-          style={{ minHeight: '36px', padding: '4px 12px', fontSize: 'var(--ref-type-caption)' }}
-          onClick={() => uiStore.navigate('control')}
-        >
-          חזרה לנהיגה ידנית
-        </button>
-      </div>
+      )}
+      {connected && estopActive && (
+        <div className="alert-banner alert-banner--danger" style={{ borderRadius: 'var(--ref-radius-md)' }}>
+          <span>עצירת חירום פעילה - הניווט האוטונומי חסום עד לשחרור.</span>
+        </div>
+      )}
 
       <div className="map-layout">
-        {/* 70% 2D SLAM + LiDAR Canvas Stage */}
-        <div className="map-canvas-stage">
-          <SlamMapCanvas interactiveGoal={selectedMissionId === 'goto_goal'} />
+        {/* ---------------- Stage ---------------- */}
+        <div className="map-canvas-stage" style={{ display: 'flex', flexDirection: 'column' }}>
+          <div
+            className="segmented"
+            style={{ position: 'absolute', insetBlockStart: 10, insetInlineStart: 10, zIndex: 11 }}
+            role="tablist"
+          >
+            {STAGE_TABS.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={stageView === t.id}
+                className={`segmented__btn ${stageView === t.id ? 'segmented__btn--active' : ''}`}
+                onClick={() => autonomyStore.setStageView(t.id)}
+              >
+                {t.icon}
+                <span>{t.label}</span>
+              </button>
+            ))}
+          </div>
 
-          {/* Top-Right Readout Pill */}
-          <div className="hud-overlay-pill hud-overlay-pill--top-start">
-            <Compass size={15} strokeWidth={1.75} color="#38BDF8" />
-            <bdi>
-              X: {status.pose.x.toFixed(2)}m | Y: {status.pose.y.toFixed(2)}m | Yaw:{' '}
-              {Math.round(telemetry.imu.yaw)}°
-            </bdi>
-            {previewGoal && (
-              <span style={{ color: '#38BDF8' }}>
-                • יעד: <bdi>({previewGoal.x}m, {previewGoal.y}m)</bdi>
-              </span>
+          <div style={{ position: 'relative', flex: 1, minBlockSize: 420 }}>
+            {stageView === 'map2d' && (
+              <Map2DView
+                enabled={connected}
+                zoom={mapZoom}
+                panX={panX}
+                panY={panY}
+                onPan={autonomyStore.setPan}
+                onPick={onPick}
+                draftWaypoints={draftWaypoints}
+                previewGoal={tool === 'goal' ? previewGoal : null}
+                pendingPose={pendingPose}
+              />
+            )}
+            {stageView === 'live3d' && <Live3DView enabled={connected} />}
+            {stageView === 'full3d' && <Full3DView enabled={connected} {...full3d} />}
+            {stageView === 'radar' && <LidarRadar points={status.scan_xy || []} rangeM={radarRange} />}
+          </div>
+
+          {/* Pose / nav readout */}
+          {connected && (
+            <div className="hud-overlay-pill" style={{ insetBlockEnd: 12, insetInlineEnd: 12 }}>
+              <bdi>
+                {status.pose.valid
+                  ? `X ${status.pose.x.toFixed(2)} | Y ${status.pose.y.toFixed(2)} | ${Math.round(status.pose.yaw_deg)}°`
+                  : 'אין מיקום'}
+              </bdi>
+              {navActive && nav.distance_remaining != null && (
+                <span style={{ color: '#38BDF8' }}>
+                  • נותרו <bdi>{nav.distance_remaining.toFixed(1)}m</bdi>
+                </span>
+              )}
+              {typeof status.voxels === 'number' && (
+                <span style={{ color: 'var(--sys-text-secondary)' }}>
+                  • <bdi>{status.voxels.toLocaleString()}</bdi> ווקסלים
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Stage tools */}
+          <div className="map-floating-tools" role="toolbar" aria-label="כלי תצוגה" style={{ insetBlockStart: 60 }}>
+            {stageView === 'map2d' && (
+              <>
+                <button type="button" className="btn btn--secondary btn--icon" aria-label="הגדל" onClick={() => autonomyStore.setZoom(mapZoom * 1.3)}>
+                  <Plus size={18} strokeWidth={1.75} />
+                </button>
+                <button type="button" className="btn btn--secondary btn--icon" aria-label="הקטן" onClick={() => autonomyStore.setZoom(mapZoom / 1.3)}>
+                  <Minus size={18} strokeWidth={1.75} />
+                </button>
+                <button type="button" className="btn btn--secondary btn--icon" aria-label="התאם מפה למסך" onClick={() => autonomyStore.centerOnRobot()}>
+                  <Crosshair size={18} strokeWidth={1.75} />
+                </button>
+              </>
+            )}
+            {stageView === 'full3d' && (
+              <>
+                <button type="button" className="btn btn--secondary btn--icon" aria-label="סובב שמאלה" onClick={() => autonomyStore.setFull3d({ az: (full3d.az + 270) % 360 })}>
+                  <RotateCcw size={18} strokeWidth={1.75} />
+                </button>
+                <button type="button" className="btn btn--secondary btn--icon" aria-label="סובב ימינה" onClick={() => autonomyStore.setFull3d({ az: (full3d.az + 90) % 360 })}>
+                  <RotateCw size={18} strokeWidth={1.75} />
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${full3d.view === 'top' ? 'btn--primary' : 'btn--secondary'} btn--icon`}
+                  aria-label="מבט על / איזומטרי"
+                  title="מבט על / איזומטרי"
+                  onClick={() => autonomyStore.setFull3d({ view: full3d.view === 'top' ? 'iso' : 'top' })}
+                >
+                  <Eye size={18} strokeWidth={1.75} />
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${full3d.removeCeiling ? 'btn--primary' : 'btn--secondary'} btn--icon`}
+                  aria-label="הסר תקרה"
+                  title="הסר תקרה (מעל 1.6 מ')"
+                  onClick={() => autonomyStore.setFull3d({ removeCeiling: !full3d.removeCeiling })}
+                >
+                  <Box size={18} strokeWidth={1.75} />
+                </button>
+              </>
+            )}
+            {stageView === 'radar' && (
+              <button type="button" className="btn btn--secondary" onClick={() => setRadarRange(radarRange === 4 ? 8 : radarRange === 8 ? 2 : 4)}>
+                <bdi>{radarRange}m</bdi>
+              </button>
             )}
           </div>
+          {stageView === 'full3d' && (
+            <div className="hud-overlay-pill hud-overlay-pill--top-start" style={{ insetBlockStart: 60 }}>
+              <span>{full3d.mapId ? `מפה שמורה: ${status.saved_maps.find((m) => m.id === full3d.mapId)?.name ?? full3d.mapId}` : 'המודל הנוכחי'}</span>
+              {full3d.mapId && (
+                <button type="button" className="btn btn--tertiary" style={{ minHeight: 26, padding: '0 6px' }} onClick={() => autonomyStore.setFull3d({ mapId: null })}>
+                  הצג נוכחי
+                </button>
+              )}
+            </div>
+          )}
 
-          {/* Accessible Floating Map Tools (+ / - / Center / Layers — WCAG 2.5.7) */}
-          <div className="map-floating-tools" role="toolbar" aria-label="כלי שליטה במפה">
-            <button
-              type="button"
-              className="btn btn--secondary btn--icon"
-              aria-label="הגדל מפה"
-              title="זום פנימה"
-              onClick={() => autonomyStore.setZoom(mapZoom + 0.25)}
-            >
-              <Plus size={18} strokeWidth={1.75} />
-            </button>
-            <button
-              type="button"
-              className="btn btn--secondary btn--icon"
-              aria-label="הקטן מפה"
-              title="זום החוצה"
-              onClick={() => autonomyStore.setZoom(mapZoom - 0.25)}
-            >
-              <Minus size={18} strokeWidth={1.75} />
-            </button>
-            <button
-              type="button"
-              className="btn btn--secondary btn--icon"
-              aria-label="מרכז על הרובוט"
-              title="מרכז על הרובוט"
-              onClick={() => autonomyStore.centerOnRobot()}
-            >
-              <Crosshair size={18} strokeWidth={1.75} />
-            </button>
-            <button
-              type="button"
-              className={`btn ${layers.grid ? 'btn--primary' : 'btn--secondary'} btn--icon`}
-              aria-label="הצג/הסתר רשת קואורדינטות"
-              title="שכבת רשת"
-              onClick={() => autonomyStore.toggleLayer('grid')}
-            >
-              <Layers size={18} strokeWidth={1.75} />
-            </button>
-          </div>
-
-          {/* Floating Live Camera PiP (240x135px — UI §4.3) */}
+          {/* Live camera PiP (OAK bottom camera by default - "see the surroundings while driving") */}
           {pipMinimized ? (
             <button
               type="button"
               className="btn btn--secondary"
-              style={{
-                position: 'absolute',
-                insetBlockEnd: '12px',
-                insetInlineStart: '12px',
-                zIndex: 10,
-                fontSize: 'var(--ref-type-caption)',
-              }}
+              style={{ position: 'absolute', insetBlockEnd: 12, insetInlineStart: 12, zIndex: 10, fontSize: 'var(--ref-type-caption)' }}
               onClick={() => autonomyStore.setPipMinimized(false)}
             >
               <Eye size={16} strokeWidth={1.75} />
@@ -142,17 +321,16 @@ export const MapAutonomyPage: React.FC = () => {
             </button>
           ) : (
             <div className="map-pip-box">
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  padding: '2px 6px 4px',
-                }}
-              >
-                <span className="type-caption" style={{ fontWeight: 600 }}>
-                  מצלמה עליונה (PiP)
-                </span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '2px 6px 4px' }}>
+                <button
+                  type="button"
+                  className="btn btn--tertiary"
+                  style={{ minHeight: 28, padding: '0 6px', fontSize: 'var(--ref-type-caption)' }}
+                  onClick={() => autonomyStore.setPipCamera(pipCamera === 'bottom' ? 'top' : 'bottom')}
+                  title="החלף מצלמה"
+                >
+                  {pipCamera === 'bottom' ? 'מצלמה קדמית (OAK)' : 'מצלמה עליונה'} ⇄
+                </button>
                 <button
                   type="button"
                   className="btn btn--tertiary btn--icon"
@@ -163,132 +341,222 @@ export const MapAutonomyPage: React.FC = () => {
                   <Minimize2 size={15} strokeWidth={1.75} />
                 </button>
               </div>
-              <CameraViewport cameraId="top" showHud={false} lowQuality compact />
+              <CameraViewport key={pipCamera} cameraId={pipCamera} showHud={false} lowQuality compact />
             </div>
           )}
         </div>
 
-        {/* 30% Mission Management Panel (Single clean column — UI §4.3) */}
-        <aside className="card" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          <h2 className="type-subtitle">הגדרת משימה אוטונומית</h2>
-
-          {/* 1. Map Selector */}
-          <div className="field">
-            <span className="field__label">1. בחירת מפה</span>
-            <div className="segmented segmented--full">
-              <button
-                type="button"
-                className={`segmented__btn ${
-                  selectedMapMode === 'new_slam' ? 'segmented__btn--active' : ''
-                }`}
-                onClick={() => autonomyStore.setSelectedMapMode('new_slam')}
-              >
-                מיפוי חדש (SLAM)
-              </button>
-              <button
-                type="button"
-                className={`segmented__btn ${
-                  selectedMapMode === 'saved_map' ? 'segmented__btn--active' : ''
-                }`}
-                onClick={() => autonomyStore.setSelectedMapMode('saved_map')}
-              >
-                מפה שמורה
+        {/* ---------------- Side panel ---------------- */}
+        <aside className="card" style={{ display: 'flex', flexDirection: 'column', gap: '16px', overflowY: 'auto' }}>
+          {/* 1. Map */}
+          <section className="field">
+            <span className="field__label">1. מפה</span>
+            <div className="card card--compact card--elevated" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <span className="type-caption">
+                {mapMode === 'mapping' && 'ממפה עכשיו (מפה חדשה)'}
+                {mapMode === 'localization' && `מפה שמורה: ${status.saved_maps.find((m) => m.id === status.active_map)?.name ?? status.active_map}`}
+                {mapMode === 'idle' && 'אין מיפוי פעיל'}
+              </span>
+              <button type="button" className="btn btn--secondary" disabled={!connected || busy} onClick={newMapping}>
+                <RotateCcw size={16} strokeWidth={1.75} />
+                <span>מיפוי חדש</span>
               </button>
             </div>
-            {selectedMapMode === 'saved_map' && (
-              <p className="field__hint">
-                טרם נשמרו מפות במערכת. בעת חיבור מנוע ה-SLAM יופיעו כאן המפות השמורות לבחירה.
-              </p>
-            )}
-          </div>
-
-          {/* 2. Mission Type Selector */}
-          <div className="field">
-            <label htmlFor="mission-select" className="field__label">
-              2. סוג משימה
-            </label>
-            <select
-              id="mission-select"
-              className="select"
-              value={selectedMissionId}
-              onChange={(e) => autonomyStore.setSelectedMissionId(e.target.value)}
-            >
-              {status.available_missions.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-            </select>
-            {selectedMission && <p className="field__hint">{selectedMission.description}</p>}
-          </div>
-
-          {/* 3. Mission Parameters */}
-          <div className="field">
-            <label htmlFor="mission-duration-input" className="field__label">
-              3. משך סריקה מירבי (דקות)
-            </label>
-            <input
-              id="mission-duration-input"
-              type="text"
-              inputMode="decimal"
-              className="input"
-              value={durationMin}
-              onChange={(e) => autonomyStore.setDurationMin(e.target.value)}
-            />
-          </div>
-
-          {/* Progressive Disclosure for Advanced Navigation Thresholds */}
-          <details className="accordion" style={{ background: 'var(--sys-surface-elevated)' }}>
-            <summary className="accordion__summary" style={{ fontSize: 'var(--ref-type-body)', minHeight: '46px' }}>
-              <span>פרמטרים מתקדמים (NBV)</span>
-            </summary>
-            <div className="accordion__body">
-              <div className="field">
-                <span className="type-caption" style={{ fontWeight: 600 }}>
-                  מהירות אוטונומית מירבית: <bdi>0.08 m/s</bdi>
-                </span>
-                <span className="type-caption" style={{ color: 'var(--sys-text-secondary)' }}>
-                  מרחק בטיחות ממכשול: <bdi>0.35 m</bdi>
-                </span>
-              </div>
-            </div>
-          </details>
-
-          {/* Service Readiness Summary */}
-          <div
-            className="card card--compact card--elevated"
-            style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
-          >
-            <span className="type-caption" style={{ fontWeight: 600 }}>
-              סטטוס שירותי אוטונומיה
-            </span>
-            {status.services.map((srv) => (
-              <div
-                key={srv.id}
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  fontSize: 'var(--ref-type-caption)',
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                className="input"
+                placeholder="שם למפה (למשל: סלון)"
+                value={mapName}
+                onChange={(e) => setMapName(e.target.value)}
+                aria-label="שם המפה לשמירה"
+              />
+              <button
+                type="button"
+                className="btn btn--primary"
+                disabled={!connected || busy}
+                onClick={async () => {
+                  if (await run({ action: 'save_map', name: mapName })) setMapName('');
                 }}
               >
+                <Save size={16} strokeWidth={1.75} />
+                <span>שמור</span>
+              </button>
+            </div>
+            <p className="field__hint">השמירה כוללת מפה דו-ממדית לניווט, מודל תלת-ממדי ונקודות ציון.</p>
+
+            {status.saved_maps.length > 0 && (
+              <details className="accordion" open={status.saved_maps.length <= 3}>
+                <summary className="accordion__summary">מפות שמורות ({status.saved_maps.length})</summary>
+                <div className="accordion__body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {status.saved_maps.map((m) => (
+                    <div key={m.id} className="card card--compact card--elevated" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <img
+                        src={`/api/autonomy/maps/${encodeURIComponent(m.id)}/preview_2d.jpg`}
+                        alt=""
+                        loading="lazy"
+                        style={{ inlineSize: 56, blockSize: 56, objectFit: 'cover', borderRadius: 6, background: '#161D2B' }}
+                      />
+                      <div style={{ flex: 1, minInlineSize: 0 }}>
+                        <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {m.name} {status.active_map === m.id && <span className="badge badge--success">פעילה</span>}
+                        </div>
+                        <div className="type-caption" style={{ color: 'var(--sys-text-secondary)' }}>
+                          <bdi>{m.created_at}</bdi>
+                          {m.area_m2 != null && <> • <bdi>{Math.round(m.area_m2)}</bdi> מ"ר</>}
+                          {!!m.waypoints && <> • {m.waypoints} נק'</>}
+                        </div>
+                      </div>
+                      <button type="button" className="btn btn--secondary btn--icon" title="טען וניווט במפה" aria-label={`טען את ${m.name}`} disabled={!connected || busy} onClick={() => loadMap(m.id)}>
+                        <Play size={16} strokeWidth={1.75} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--secondary btn--icon"
+                        title="הצג מודל תלת-ממדי"
+                        aria-label={`מודל תלת-ממדי של ${m.name}`}
+                        disabled={!connected}
+                        onClick={() => {
+                          autonomyStore.setFull3d({ mapId: m.id });
+                          autonomyStore.setStageView('full3d');
+                        }}
+                      >
+                        <Box size={16} strokeWidth={1.75} />
+                      </button>
+                      <button type="button" className="btn btn--danger-outline btn--icon" title="מחק" aria-label={`מחק את ${m.name}`} disabled={!connected || busy} onClick={() => deleteMap(m.id, m.name)}>
+                        <Trash2 size={16} strokeWidth={1.75} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+          </section>
+
+          {/* 2. Navigation */}
+          <section className="field">
+            <span className="field__label">2. ניווט אוטונומי</span>
+            <div className="segmented segmented--full" role="radiogroup" aria-label="פעולת לחיצה על המפה">
+              <button type="button" className={`segmented__btn ${tool === 'goal' ? 'segmented__btn--active' : ''}`} onClick={() => selectTool('goal')}>
+                <Flag size={15} strokeWidth={1.75} /> יעד
+              </button>
+              <button type="button" className={`segmented__btn ${tool === 'waypoint' ? 'segmented__btn--active' : ''}`} onClick={() => selectTool('waypoint')}>
+                <MapPin size={15} strokeWidth={1.75} /> נקודות ציון
+              </button>
+              {localization && (
+                <button type="button" className={`segmented__btn ${tool === 'initpose' ? 'segmented__btn--active' : ''}`} onClick={() => selectTool('initpose')}>
+                  <Crosshair size={15} strokeWidth={1.75} /> קבע מיקום
+                </button>
+              )}
+            </div>
+            <p className="field__hint">
+              {tool === 'goal' && 'לחץ על המפה כדי לבחור יעד, ואז "סע ליעד".'}
+              {tool === 'waypoint' && 'לחץ על המפה כדי להוסיף נקודות לפי הסדר. גרירה מזיזה את המפה.'}
+              {tool === 'initpose' && (pendingPose ? 'עכשיו לחץ על הנקודה שאליה הרובוט מסתכל.' : 'לחץ על המקום שבו הרובוט נמצא באמת.')}
+            </p>
+
+            {tool === 'goal' && (
+              <button
+                type="button"
+                className="btn btn--primary btn--full"
+                disabled={!canDrive || !previewGoal}
+                onClick={() => previewGoal && run({ action: 'goto', x: previewGoal.x, y: previewGoal.y })}
+              >
+                <Flag size={18} strokeWidth={2} />
+                <span>{previewGoal ? `סע ליעד (${previewGoal.x}, ${previewGoal.y})` : 'בחר יעד על המפה'}</span>
+              </button>
+            )}
+
+            {tool === 'waypoint' && (
+              <>
+                {draftWaypoints.length > 0 ? (
+                  <ol style={{ margin: 0, paddingInlineStart: 20, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    {draftWaypoints.map((p, i) => (
+                      <li key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <bdi className="type-caption num-tabular">
+                          ({p.x.toFixed(2)}, {p.y.toFixed(2)})
+                        </bdi>
+                        <button type="button" className="btn btn--tertiary btn--icon" aria-label={`הסר נקודה ${i + 1}`} style={{ minHeight: 28, minInlineSize: 28 }} onClick={() => autonomyStore.removeWaypoint(i)}>
+                          <Trash2 size={14} strokeWidth={1.75} />
+                        </button>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="type-caption" style={{ color: 'var(--sys-text-secondary)' }}>
+                    אין נקודות ציון עדיין.
+                  </p>
+                )}
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="btn btn--secondary" disabled={!connected || busy} onClick={saveWaypoints}>
+                    <Save size={16} strokeWidth={1.75} /> שמור נקודות
+                  </button>
+                  <button type="button" className="btn btn--tertiary" disabled={draftWaypoints.length === 0} onClick={() => autonomyStore.clearWaypoints()}>
+                    נקה
+                  </button>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="btn btn--primary" style={{ flex: 1 }} disabled={!canDrive || draftWaypoints.length === 0} onClick={() => startRoute(false)}>
+                    <Route size={16} strokeWidth={2} /> סע במסלול
+                  </button>
+                  <button type="button" className="btn btn--primary" style={{ flex: 1 }} disabled={!canDrive || draftWaypoints.length < 2} onClick={() => startRoute(true)}>
+                    <Repeat size={16} strokeWidth={2} /> סיור מחזורי
+                  </button>
+                </div>
+              </>
+            )}
+
+            <button type="button" className="btn btn--secondary btn--full" disabled={!canDrive} onClick={() => run({ action: 'goto', x: 0, y: 0, yaw: 0 })}>
+              <Home size={16} strokeWidth={1.75} /> חזרה לנקודת המוצא
+            </button>
+
+            {/* Nav state + stop */}
+            <div className="card card--compact card--elevated" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span className="type-caption" style={{ fontWeight: 600 }}>
+                  מצב ניווט
+                </span>
+                <span className={`badge ${navActive ? 'badge--action' : nav.state === 'failed' ? 'badge--danger' : nav.state === 'succeeded' ? 'badge--success' : 'badge--neutral'}`}>
+                  {nav.patrol && navActive ? `סיור • סבב ${(nav.loops ?? 0) + 1}` : NAV_LABELS[nav.state] ?? nav.state}
+                </span>
+              </div>
+              {nav.message && <span className="type-caption">{nav.message}</span>}
+              {navActive && !!nav.total_wp && (
+                <span className="type-caption">
+                  נקודה <bdi>{(nav.current_wp ?? 0) + 1}</bdi> מתוך <bdi>{nav.total_wp}</bdi>
+                </span>
+              )}
+              <button
+                type="button"
+                className="btn btn--danger-outline btn--full"
+                style={{ minHeight: 48 }}
+                disabled={!connected || !navActive}
+                onClick={() => run({ action: 'cancel' })}
+              >
+                <Square size={18} strokeWidth={2} /> עצור ניווט
+              </button>
+            </div>
+          </section>
+
+          {/* 3. Services */}
+          <section className="card card--compact card--elevated" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <span className="type-caption" style={{ fontWeight: 600 }}>
+              סטטוס מערכות
+            </span>
+            {status.services.map((srv) => (
+              <div key={srv.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 'var(--ref-type-caption)' }}>
                 <span>{srv.name}</span>
-                <span className="badge badge--neutral">{srv.label}</span>
+                <span className={`badge ${badgeFor(srv.status)}`}>{srv.label}</span>
               </div>
             ))}
-          </div>
-
-          {/* 4. Single Primary Action Button (Disabled cleanly while unconnected) */}
-          <button
-            type="button"
-            className="btn btn--primary btn--full"
-            style={{ minHeight: '48px', marginBlockStart: 'auto' }}
-            disabled
-            title="מצב אוטונומי אינו מחובר בגרסה הנוכחית"
-          >
-            <Play size={18} strokeWidth={2} />
-            <span>התחל משימה (מוכן לחיבור עתידי)</span>
-          </button>
+            {(status.errors || []).length > 0 && (
+              <details>
+                <summary className="type-caption">שגיאות אחרונות ({status.errors!.length})</summary>
+                <pre className="mono-ltr type-caption" style={{ whiteSpace: 'pre-wrap', margin: 0 }}>
+                  {status.errors!.join('\n')}
+                </pre>
+              </details>
+            )}
+          </section>
         </aside>
       </div>
     </>

@@ -42,6 +42,11 @@ RUN echo "--> Installing core components and build tools..." && \
         ros-humble-joint-state-publisher-gui \
         ros-humble-rosbridge-suite \
         ros-humble-libg2o \
+        ros-humble-slam-toolbox \
+        ros-humble-depthai-ros-driver \
+        ros-humble-image-proc \
+        python3-opencv \
+        python3-numpy \
         python3-pip \
         python3-rosdep \
         python3-colcon-common-extensions \

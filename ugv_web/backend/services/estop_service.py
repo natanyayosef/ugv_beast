@@ -24,6 +24,7 @@ class EStopService:
         self._active_driver_sid: Optional[str] = None
         self._last_drive_heartbeat: float = 0.0
         self._is_driving: bool = False
+        self._last_manual_motion: float = 0.0
         self._listeners: List[Callable[[Dict[str, Any]], None]] = []
 
         threading.Thread(target=self._watchdog_loop, daemon=True, name="ugv-safety-watchdog").start()
@@ -49,7 +50,14 @@ class EStopService:
             self._active_driver_sid = sid
             self._last_drive_heartbeat = time.time()
             self._is_driving = is_nonzero
+            if is_nonzero:
+                self._last_manual_motion = self._last_drive_heartbeat
             return True
+
+    def manual_override_active(self, window_sec: float = 1.0) -> bool:
+        """True while the operator is driving manually (or did so within window_sec): autonomy must yield."""
+        with self._lock:
+            return self._is_driving or (time.time() - self._last_manual_motion) < window_sec
 
     def clear_estop(self) -> Dict[str, Any]:
         with self._lock:

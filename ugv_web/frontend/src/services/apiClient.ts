@@ -24,6 +24,13 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const apiClient = {
+  /** Mapping / navigation commands, executed by ugv_autonomy_node on the robot */
+  autonomyAction: (body: { action: string } & Record<string, unknown>) =>
+    requestJson<{ ok: boolean; message: string; id?: string }>('/api/autonomy/action', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
   capturePhoto: (camera: CameraId = 'top') =>
     requestJson<{ ok: boolean; filename: string; url: string; message: string }>(
       '/api/cameras/capture',

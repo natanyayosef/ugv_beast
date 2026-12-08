@@ -129,8 +129,8 @@ export interface AutonomyStatus {
     status: 'ok' | 'warning' | 'error' | 'unconnected';
     label: string;
   }>;
-  pose: { x: number; y: number; yaw_deg: number };
-  saved_maps: Array<{ id: string; name: string; created_at: string }>;
+  pose: { x: number; y: number; yaw_deg: number; valid?: boolean };
+  saved_maps: SavedMap[];
   available_missions: Array<{
     id: string;
     name: string;
@@ -138,6 +138,53 @@ export interface AutonomyStatus {
     default_duration_sec: number;
     enabled: boolean;
   }>;
+  active_mission?: string | null;
+  /** Live data from ugv_autonomy_node (present when connected) */
+  nav?: NavState;
+  map_info?: MapInfo | null;
+  /** Lidar points in the robot frame [x forward, y left] (meters) */
+  scan_xy?: Array<[number, number]>;
+  voxels?: number;
+  active_map?: string | null;
+  map_mode?: 'mapping' | 'localization' | 'idle';
+  waypoints?: Array<[number, number]>;
+  topics?: Record<string, number | null>;
+  errors?: string[];
+}
+
+export interface SavedMap {
+  id: string;
+  name: string;
+  created_at: string;
+  voxels?: number;
+  waypoints?: number;
+  area_m2?: number | null;
+}
+
+export interface NavState {
+  state: 'idle' | 'starting' | 'navigating' | 'succeeded' | 'failed' | 'canceled';
+  goal?: [number, number] | null;
+  patrol?: boolean;
+  loops?: number;
+  distance_remaining?: number | null;
+  message?: string;
+  current_wp?: number | null;
+  total_wp?: number;
+}
+
+export interface MapInfo {
+  width: number;
+  height: number;
+  resolution: number;
+  origin_x: number;
+  origin_y: number;
+}
+
+/** Returned in the X-Map-Meta header of /api/autonomy/map2d.png */
+export interface Map2dMeta extends MapInfo {
+  scale: number;
+  img_w: number;
+  img_h: number;
 }
 
 export interface MediaItem {

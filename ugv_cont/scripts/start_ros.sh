@@ -5,9 +5,16 @@
 # Killing processes alone does NOT remove zombies - only container restart does.
 #
 # Usage:
-#   ./start_ros.sh           # Start with EKF sensor fusion
+#   ./start_ros.sh               # Start with EKF; the web UI (ugv_web) owns the ESP32 serial port (default)
+#   ./start_ros.sh --ros-serial  # Legacy: ROS ugv_bringup/ugv_driver open /dev/ttyAMA0 (ONLY if ugv_web is stopped)
 
 CONTAINER_NAME="ugv_rpi_ros_humble"
+WEB_BRIDGE=true
+for arg in "$@"; do
+    case "$arg" in
+        --ros-serial) WEB_BRIDGE=false ;;
+    esac
+done
 SLAM_MAX_RETRIES=3
 
 # Colors for output
@@ -34,6 +41,11 @@ log_err() {
 
 echo "=== ROS2 Start Script (EKF Mode) ==="
 echo "Mode: EKF (IMU + Laser Odometry fusion)"
+if [ "${WEB_BRIDGE}" = true ]; then
+    echo "Serial: web UI owns /dev/ttyAMA0 (ugv_web_bridge)"
+else
+    echo "Serial: LEGACY - ROS ugv_bringup/ugv_driver own /dev/ttyAMA0"
+fi
 echo ""
 
 # Check container
@@ -83,7 +95,21 @@ fi
 
 # Copy configs
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_DIR="$(dirname "${SCRIPT_DIR}")"
+REPO_DIR="$(dirname "${SCRIPT_DIR}")"      # .../ugv_beast/ugv_cont
+REPO_ROOT="$(dirname "${REPO_DIR}")"       # .../ugv_beast
+
+# Serial ownership sanity check: never let two processes read the ESP32 UART
+WEB_RUNNING=false
+if pgrep -f "ugv_web/backend/main.py" > /dev/null 2>&1; then
+    WEB_RUNNING=true
+fi
+if [ "${WEB_BRIDGE}" = true ] && [ "${WEB_RUNNING}" = false ]; then
+    log_warn "ugv_web is not running - ROS will get no IMU/wheel data until you start it (ugv_web/scripts/start_web.sh)"
+fi
+if [ "${WEB_BRIDGE}" = false ] && [ "${WEB_RUNNING}" = true ]; then
+    log_err "--ros-serial while ugv_web is running would put two readers on /dev/ttyAMA0. Stop ugv_web first."
+    exit 1
+fi
 docker cp "${REPO_DIR}/config/slam_toolbox_optimized.yaml" ${CONTAINER_NAME}:/tmp/slam_toolbox_optimized.yaml 2>/dev/null
 
 # ============================================================================
@@ -97,15 +123,26 @@ log "Starting EKF mode bringup..."
 if [ -f "${REPO_DIR}/launch/bringup_ekf_simple.launch.py" ]; then
     docker cp "${REPO_DIR}/launch/bringup_ekf_simple.launch.py" ${CONTAINER_NAME}:/root/ugv_ws/install/ugv_bringup/share/ugv_bringup/launch/
 fi
-if [ -f "/home/ws/ugv_ws/src/ugv_main/ugv_bringup/param/ekf.yaml" ]; then
-    docker cp /home/ws/ugv_ws/src/ugv_main/ugv_bringup/param/ekf.yaml ${CONTAINER_NAME}:/root/ugv_ws/install/ugv_bringup/share/ugv_bringup/param/ekf.yaml
+# ekf.yaml lives in this repo (the old hard-coded /home/ws/ugv_ws path does not exist on this robot)
+EKF_YAML=""
+for cand in "${REPO_ROOT}/ugv_ws/src/ugv_main/ugv_bringup/param/ekf.yaml" "/home/ws/ugv_ws/src/ugv_main/ugv_bringup/param/ekf.yaml"; do
+    if [ -f "${cand}" ]; then EKF_YAML="${cand}"; break; fi
+done
+if [ -n "${EKF_YAML}" ]; then
+    docker cp "${EKF_YAML}" ${CONTAINER_NAME}:/root/ugv_ws/install/ugv_bringup/share/ugv_bringup/param/ekf.yaml
+    log_ok "EKF config copied from ${EKF_YAML}"
+else
+    log_warn "ekf.yaml not found - EKF uses the copy baked into the image"
 fi
+# Single-owner serial bridge node
+docker exec ${CONTAINER_NAME} mkdir -p /root/ugv_web_bridge
+docker cp "${REPO_DIR}/ros_bridge/ugv_web_bridge.py" ${CONTAINER_NAME}:/root/ugv_web_bridge/ugv_web_bridge.py
 docker exec -d ${CONTAINER_NAME} /bin/bash -c "
 source /opt/ros/humble/setup.bash && \
 source /root/ugv_ws/install/setup.bash && \
 export UGV_MODEL=ugv_beast && \
 export LDLIDAR_MODEL=ld19 && \
-ros2 launch ugv_bringup bringup_ekf_simple.launch.py > /tmp/bringup.log 2>&1
+ros2 launch ugv_bringup bringup_ekf_simple.launch.py web_bridge:=${WEB_BRIDGE} > /tmp/bringup.log 2>&1
 "
 BRINGUP_WAIT=10
 
@@ -283,6 +320,45 @@ if [ "${SLAM_SUCCESS}" = false ]; then
 fi
 
 # ============================================================================
+# AUTONOMY NODE (3D model, saved maps, Nav2 navigation, OAK driver supervision)
+# ============================================================================
+echo ""
+log "=== Starting Autonomy Node ==="
+docker exec ${CONTAINER_NAME} mkdir -p /root/ugv_autonomy /root/ugv_maps
+for f in ugv_autonomy_node.py voxel_map.py render.py nav2_params.yaml oak_ros.yaml oak_ros.launch.py; do
+    docker cp "${REPO_DIR}/autonomy/${f}" ${CONTAINER_NAME}:/root/ugv_autonomy/${f}
+done
+if ! docker exec ${CONTAINER_NAME} python3 -c "import numpy, cv2" 2>/dev/null; then
+    log_warn "python3 numpy/opencv missing in the container - installing python3-opencv (one time, needs internet)"
+    docker exec ${CONTAINER_NAME} bash -c "apt-get update -qq && apt-get install -y -qq python3-opencv python3-numpy" > /tmp/ugv_apt.log 2>&1 \
+        && log_ok "python3-opencv installed (run 'docker commit ${CONTAINER_NAME} ugv_beast_arm64:humble-oak' to keep it)" \
+        || log_err "apt install failed - see /tmp/ugv_apt.log"
+fi
+if ! docker exec ${CONTAINER_NAME} bash -c "source /opt/ros/humble/setup.bash && ros2 pkg prefix nav2_bringup" > /dev/null 2>&1; then
+    log_warn "nav2_bringup not found in the container - navigation will not start"
+fi
+if ! docker exec ${CONTAINER_NAME} bash -c "source /opt/ros/humble/setup.bash && source /root/ugv_ws/install/setup.bash && ros2 pkg prefix depthai_ros_driver" > /dev/null 2>&1; then
+    log_warn "depthai_ros_driver not found in the container - 3D model / OAK via ROS will not work"
+fi
+docker exec -d ${CONTAINER_NAME} /bin/bash -c "
+source /opt/ros/humble/setup.bash && \
+source /root/ugv_ws/install/setup.bash && \
+cd /root/ugv_autonomy && \
+exec python3 ugv_autonomy_node.py > /tmp/ugv_autonomy.log 2>&1
+"
+AUTONOMY_OK=false
+for i in $(seq 1 15); do
+    if curl -s -m 1 http://127.0.0.1:5812/status > /dev/null 2>&1; then AUTONOMY_OK=true; break; fi
+    sleep 1
+done
+if [ "${AUTONOMY_OK}" = true ]; then
+    log_ok "Autonomy node API: http://127.0.0.1:5812 (OAK driver starts in the background, ~15s)"
+else
+    log_err "Autonomy node did not start - docker exec ${CONTAINER_NAME} tail -30 /tmp/ugv_autonomy.log"
+    docker exec ${CONTAINER_NAME} tail -10 /tmp/ugv_autonomy.log 2>/dev/null || true
+fi
+
+# ============================================================================
 # VERIFY EKF
 # ============================================================================
 echo ""
@@ -344,6 +420,23 @@ if echo "${TOPICS}" | grep -q "^/map$"; then
     log_ok "/map: AVAILABLE"
 else
     log_err "/map: NOT AVAILABLE"
+fi
+
+# ESP32 data reaching ROS (IMU + wheel odometry)
+if timeout 6 docker exec ${CONTAINER_NAME} bash -c "source /opt/ros/humble/setup.bash && timeout 5 ros2 topic echo /imu/data_raw --once" 2>/dev/null | grep -q "angular_velocity"; then
+    log_ok "/imu/data_raw: PUBLISHING (ESP32 -> ROS ok)"
+else
+    log_err "/imu/data_raw: NO DATA (web mode: is ugv_web running? legacy: check /tmp/bringup.log)"
+fi
+
+# Serial ownership: in web mode nothing inside the container may hold the UART
+if [ "${WEB_BRIDGE}" = true ] && docker exec ${CONTAINER_NAME} pgrep -f "ugv_bringup/ugv_(bringup|driver)" > /dev/null 2>&1; then
+    log_err "ugv_bringup/ugv_driver are running in web mode - serial conflict!"
+fi
+
+RF2O_PROCS=$(docker exec ${CONTAINER_NAME} bash -c "ps aux | grep -c '[r]f2o_laser_odometry_node'" 2>/dev/null || echo "0")
+if [ "${RF2O_PROCS}" -gt 1 ]; then
+    log_warn "rf2o_laser_odometry is running ${RF2O_PROCS} times (expected 1)"
 fi
 
 echo ""

@@ -27,20 +27,24 @@ def register_ws_handlers(socketio: SocketIO) -> None:
             "cameras": registry.cameras.get_status(),
             "autonomy": registry.autonomy.get_status(),
             "audio": registry.audio.get_status(),
+            "ros": registry.ros.get_status(),
         }
 
     def _telemetry_broadcast_loop() -> None:
+        tick = 0
         while True:
             socketio.sleep(0.25)
+            tick += 1
             try:
-                socketio.emit(
-                    "telemetry",
-                    {
-                        "telemetry": registry.rpi.get_telemetry_snapshot(),
-                        "estop": registry.estop.get_status(),
-                        "cameras": registry.cameras.get_status(),
-                    },
-                )
+                payload = {
+                    "telemetry": registry.rpi.get_telemetry_snapshot(),
+                    "estop": registry.estop.get_status(),
+                    "cameras": registry.cameras.get_status(),
+                    "ros": registry.ros.get_status(),
+                }
+                if tick % 2 == 0:  # mapping / navigation state + lidar radar at 2 Hz
+                    payload["autonomy"] = registry.autonomy.get_status()
+                socketio.emit("telemetry", payload)
             except Exception:
                 pass
 

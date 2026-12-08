@@ -1,0 +1,35 @@
+# depthai_ros_driver parameters for the OAK-D Lite on the UGV Beast (mapping / navigation profile).
+# Sized to fit USB2 (480 Mbps) comfortably: RGB 640x360 MJPEG + aligned depth 640x360 @ 15 fps (~70 Mbps).
+# Unknown keys are ignored by the driver, so this file is safe across depthai-ros 2.x versions.
+/oak:
+  ros__parameters:
+    camera:
+      i_pipeline_type: RGBD
+      i_nn_type: none
+      i_enable_imu: false
+      i_enable_ir: false
+      i_usb_speed: SUPER_PLUS        # max allowed; the device falls back to HIGH on a USB2 cable
+    rgb:
+      i_fps: 15.0
+      i_resolution: "1080P"
+      i_set_isp_scale: true
+      i_isp_num: 1
+      i_isp_den: 3                   # 1920x1080 -> 640x360 (full 16:9 field of view)
+      i_low_bandwidth: true          # MJPEG over USB, decoded on the Pi
+      i_low_bandwidth_quality: 80
+      i_publish_topic: true
+    left:
+      i_fps: 15.0
+      i_resolution: "480P"
+      i_publish_topic: false
+    right:
+      i_fps: 15.0
+      i_resolution: "480P"
+      i_publish_topic: false
+    stereo:
+      i_align_depth: true            # depth in the RGB optical frame, same size as RGB
+      i_subpixel: true
+      i_lr_check: true
+      i_depth_preset: HIGH_DENSITY
+      i_extended_disp: false
+      i_publish_topic: true

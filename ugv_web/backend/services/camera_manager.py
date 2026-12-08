@@ -16,7 +16,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Generator, Optional
+from typing import Any, Callable, Dict, Generator, Optional
 
 from config import PHOTOS_DIR, RPI_ROOT, VIDEOS_DIR, config_manager
 from services.oak_camera import (
@@ -159,6 +159,10 @@ class CameraManager:
         self._restart_locks = {"top": threading.Lock(), "bottom": threading.Lock()}
         self._last_auto_restart = {"top": 0.0, "bottom": 0.0}
         self.auto_restarts = {"top": 0, "bottom": 0}
+        # OAK through ROS (set by the service container): while ugv_autonomy_node runs the OAK driver,
+        # the device belongs to ROS and the bottom camera shows its frames instead of opening depthai here.
+        self._ros_oak_active: Callable[[], bool] = lambda: False
+        self._ros_oak_jpeg: Callable[[], Optional[bytes]] = lambda: None
 
         self.simulation_mode: bool = (os.environ.get("UGV_MOCK") == "1") or (not self.rpi.hardware_connected and os.name == "nt")
 
@@ -168,6 +172,18 @@ class CameraManager:
         self._start_top_producer()
         self._start_bottom_producer()
         threading.Thread(target=self._watchdog_loop, daemon=True, name="ugv-cam-watchdog").start()
+
+    def set_ros_oak_source(self, is_active: Callable[[], bool], get_jpeg: Callable[[], Optional[bytes]]) -> None:
+        self._ros_oak_active = is_active
+        self._ros_oak_jpeg = get_jpeg
+
+    def _ros_oak(self) -> bool:
+        if self.simulation_mode:
+            return False
+        try:
+            return bool(self._ros_oak_active())
+        except Exception:
+            return False
 
     def _start_top_producer(self) -> None:
         threading.Thread(target=self._top_producer_loop, args=(self._top_gen,), daemon=True,
@@ -466,7 +482,10 @@ class CameraManager:
         fps_counter = 0
         fps_ts = time.time()
         while gen == self._bottom_gen:
-            if self._bottom_viewers <= 0 or not self.bottom_connected:
+            ros_oak = self._ros_oak()
+            if ros_oak:
+                self._release_oak_for_ros()
+            if self._bottom_viewers <= 0 or not (self.bottom_connected or ros_oak):
                 self.bottom_fps = 0.0
                 self._bottom_last_frame_ts = time.time()  # idle time is not a stall
                 self._release_idle_oak()
@@ -477,7 +496,16 @@ class CameraManager:
             jpeg_bytes: Optional[bytes] = None
             oak = self._bottom_oak
             try:
-                if self.simulation_mode:
+                if ros_oak:
+                    jpeg_bytes = self._ros_oak_jpeg()
+                    if jpeg_bytes:
+                        self.bottom_connected = True
+                        self.bottom_source = "oak:ros"
+                        self.bottom_error = None
+                    else:
+                        self.bottom_error = "מצלמת ה-OAK מנוהלת ע\"י ROS ועדיין לא שידרה תמונה (מאתחלת...)"
+                    time.sleep(0.08)  # ~12 fps max; ROS publishes 15
+                elif self.simulation_mode:
                     jpeg_bytes = self._build_simulation_jpeg("bottom", low_quality=False)
                     time.sleep(0.066)  # ~15 FPS
                 elif oak is not None and cv2 is not None:
@@ -549,6 +577,13 @@ class CameraManager:
         frame = self._crop_digital_zoom(frame)
         ret, enc = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
         return enc.tobytes() if ret else None
+
+    def _release_oak_for_ros(self) -> None:
+        """ROS wants the OAK: close our direct depthai session right away so its driver can open it."""
+        oak = self._bottom_oak
+        if oak is not None and oak.is_open:
+            print("[UGV Web] Releasing the OAK to ROS (ugv_autonomy_node runs the OAK driver)")
+            oak.close()
 
     def _release_idle_oak(self) -> None:
         """Frees the OAK for ROS2 once nobody has watched the bottom camera for OAK_IDLE_RELEASE_SEC."""
@@ -659,7 +694,9 @@ class CameraManager:
             now = time.time()
             checks = (
                 ("top", self.top_connected and self._top_should_run(), self._top_last_frame_ts, TOP_STALL_SEC),
-                ("bottom", self.bottom_connected and self._bottom_viewers > 0, self._bottom_last_frame_ts, BOTTOM_STALL_SEC),
+                # an OAK served by ROS is supervised by ugv_autonomy_node, not restarted from here
+                ("bottom", self.bottom_connected and self._bottom_viewers > 0 and not self._ros_oak(),
+                 self._bottom_last_frame_ts, BOTTOM_STALL_SEC),
             )
             for cam_id, active, last_ts, stall_sec in checks:
                 if not active or now - last_ts < stall_sec:

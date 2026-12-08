@@ -24,7 +24,8 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
   );
 
   const { telemetry } = useTelemetryStore();
-  const { mapZoom, panX, panY, layers, previewGoal } = useAutonomyStore();
+  const { mapZoom, panX, panY, layers, previewGoal, status } = useAutonomyStore();
+  const scanXy = status.scan_xy;
   const { theme } = useUiStore();
 
   useEffect(() => {
@@ -144,6 +145,19 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
 
     // Robot Position & Live Heading Chevron (IMU Yaw)
     const yawRad = ((telemetry.imu.yaw || 0) * Math.PI) / 180;
+
+    // Live lidar points (robot frame: x forward, y left), drawn around the robot with its heading
+    if ((layers.lidar || mini) && scanXy && scanXy.length) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(yawRad);
+      for (const [x, y] of scanXy) {
+        const d = Math.hypot(x, y);
+        ctx.fillStyle = d < 0.5 ? '#F87171' : colLidar;
+        ctx.fillRect(-y * meterPx - 1.5, -x * meterPx - 1.5, 3, 3);
+      }
+      ctx.restore();
+    }
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(yawRad);
@@ -170,7 +184,7 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
     ctx.strokeStyle = '#06131F';
     ctx.stroke();
     ctx.restore();
-  }, [telemetry.imu.yaw, mapZoom, panX, panY, layers, previewGoal, mini, theme]);
+  }, [telemetry.imu.yaw, mapZoom, panX, panY, layers, previewGoal, mini, theme, scanXy]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (mini) return;
@@ -208,7 +222,7 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
       ref={canvasRef}
       style={{ inlineSize: '100%', blockSize: '100%', display: 'block' }}
       role="img"
-      aria-label={`מפת ניווט דו-ממדית. כיוון רובוט נוכחי ${Math.round(telemetry.imu.yaw)} מעלות. מצב אוטונומי מוכן לחיבור עתידי.`}
+      aria-label={`מפת ניווט דו-ממדית. כיוון רובוט נוכחי ${Math.round(telemetry.imu.yaw)} מעלות. נקודות לידר מוצגות סביב הרובוט.`}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}

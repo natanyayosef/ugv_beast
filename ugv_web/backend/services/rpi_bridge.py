@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional
 
 import psutil
 
@@ -116,6 +116,7 @@ class RpiBridge:
         self.videos_count: int = 0
 
         self.serial_log: Deque[Dict[str, Any]] = collections.deque(maxlen=60)
+        self._feedback_listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._connect_serial()
 
         # Start background workers
@@ -456,9 +457,18 @@ class RpiBridge:
                 self._append_log("ERR", f"שגיאת קריאה מסריאל: {exc}")
                 time.sleep(0.5)
 
+    def add_feedback_listener(self, cb: Callable[[Dict[str, Any]], None]) -> None:
+        """Registers a callback for every parsed ESP32 JSON message (e.g. RosLink forwarding to ROS2)."""
+        self._feedback_listeners.append(cb)
+
     def _handle_serial_feedback(self, msg: Dict[str, Any]) -> None:
         if not isinstance(msg, dict):
             return
+        for cb in self._feedback_listeners:
+            try:
+                cb(msg)
+            except Exception:
+                pass
         msg_type = msg.get("T")
         now = time.time()
         with self._state_lock:

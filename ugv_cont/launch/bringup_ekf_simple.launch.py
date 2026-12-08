@@ -2,10 +2,17 @@
 Simple EKF bringup launch file for UGV
 Uses EKF to fuse RF2O laser odometry with IMU data
 Does NOT require imu_complementary_filter package
+
+Serial ownership (web_bridge, default true):
+  true  -> the web backend (ugv_web) is the ONLY owner of /dev/ttyAMA0. ugv_web_bridge republishes its
+           ESP32 feedback as imu/data_raw, imu/mag, odom/odom_raw, voltage and sends cmd_vel back to it.
+  false -> legacy: ugv_bringup + ugv_driver open /dev/ttyAMA0 themselves (only when ugv_web is NOT running,
+           otherwise two readers corrupt the stream).
 """
 import os
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription
+from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
@@ -28,6 +35,12 @@ def generate_launch_description():
         description='Choose which rviz configuration to use'
     )
 
+    web_bridge_arg = DeclareLaunchArgument(
+        'web_bridge', default_value='true',
+        description='true: web backend owns the ESP32 serial (ugv_web_bridge). false: legacy ugv_bringup/ugv_driver'
+    )
+    web_bridge = LaunchConfiguration('web_bridge')
+
     # Include the robot state launch from the ugv_description package
     robot_state_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -43,12 +56,22 @@ def generate_launch_description():
     bringup_node = Node(
         package='ugv_bringup',
         executable='ugv_bringup',
+        condition=UnlessCondition(web_bridge),
     )
 
     # UGV driver node
     driver_node = Node(
         package='ugv_bringup',
         executable='ugv_driver',
+        condition=UnlessCondition(web_bridge),
+    )
+
+    # Single-owner bridge (copied into the container by start_ros.sh)
+    web_bridge_node = ExecuteProcess(
+        cmd=['python3', '/root/ugv_web_bridge/ugv_web_bridge.py'],
+        name='ugv_web_bridge',
+        output='screen',
+        condition=IfCondition(web_bridge),
     )
 
     # LiDAR node - launch directly instead of including ldlidar.launch.py
@@ -112,9 +135,11 @@ def generate_launch_description():
         pub_odom_tf_arg,
         use_rviz_arg,
         rviz_config_arg,
+        web_bridge_arg,
         robot_state_launch,
         bringup_node,
         driver_node,
+        web_bridge_node,
         ldlidar_node,  # Direct node instead of laser_bringup_launch
         rf2o_laser_odometry_launch,
         base_node,
