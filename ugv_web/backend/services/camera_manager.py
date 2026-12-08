@@ -1,0 +1,638 @@
+"""
+Multi-camera manager for UGV Beast Unified Web Interface:
+- Top Camera ('top'): Integrates ugv_rpi/cv_ctrl.py (CSI Picamera2 or primary USB camera)
+  supporting all 9 CV modes, detection reactions, motion lock, head light, zoom (1x/2x/4x),
+  instant photo capture, and MP4 video recording.
+- Bottom Camera ('bottom'): Auto-discovers secondary USB UVC or Pi 5 dual-CSI camera,
+  streaming on-demand only while viewed (saving Raspberry Pi CPU & Wi-Fi bandwidth per UX §6.2).
+- Thermal Camera ('thermal'): Future-ready unconnected slot (per current hardware scope).
+"""
+import datetime
+import glob
+import io
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, Generator, Optional
+
+from config import PHOTOS_DIR, RPI_ROOT, VIDEOS_DIR, config_manager
+
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    cv2 = None  # type: ignore
+    np = None  # type: ignore
+
+try:
+    from PIL import Image, ImageDraw
+except ImportError:
+    Image = None  # type: ignore
+    ImageDraw = None  # type: ignore
+
+
+CV_MODE_TO_CONFIG_KEY = {
+    "none": "cv_none",
+    "motion": "cv_moti",
+    "face": "cv_face",
+    "objects": "cv_objs",
+    "color": "cv_clor",
+    "mp_hand": "mp_hand",
+    "mp_face": "mp_face",
+    "mp_pose": "mp_pose",
+    "auto": "cv_auto",
+}
+
+REACTION_TO_CONFIG_KEY = {
+    "none": "re_none",
+    "capture": "re_capt",
+    "record": "re_reco",
+}
+
+HEAD_LIGHT_TO_INT = {
+    "off": 0,
+    "auto": 1,
+    "on": 2,
+}
+
+
+def _list_linux_usb_video_devices(exclude_index: Optional[int] = None) -> list[str]:
+    """Finds real USB V4L2 video capture devices on Linux, skipping Pi ISP/codec metadata nodes."""
+    if os.name == "nt":
+        return []
+    devices: list[str] = []
+    # Prefer /dev/v4l/by-id/*-video-index0 links (always the primary capture node of a USB UVC cam)
+    for by_id in sorted(glob.glob("/dev/v4l/by-id/*-video-index0")):
+        real = os.path.realpath(by_id)
+        if exclude_index is not None and real == f"/dev/video{exclude_index}":
+            continue
+        if real not in devices:
+            devices.append(real)
+
+    # Fallback: scan /sys/class/video4linux/video*
+    for sys_node in sorted(glob.glob("/sys/class/video4linux/video*")):
+        dev_name = os.path.basename(sys_node)
+        try:
+            idx = int(dev_name.replace("video", ""))
+        except ValueError:
+            continue
+        if exclude_index is not None and idx == exclude_index:
+            continue
+        # Only even-numbered or primary capture nodes; skip internal Pi ISP/codec nodes
+        name_file = Path(sys_node) / "name"
+        card_name = name_file.read_text(errors="ignore").strip().lower() if name_file.exists() else ""
+        if any(skip in card_name for skip in ("bcm2835", "pispbe", "rp1-cfe", "rpi-hevc", "unicam", "isp")):
+            continue
+        dev_path = f"/dev/{dev_name}"
+        if dev_path not in devices and os.path.exists(dev_path):
+            devices.append(dev_path)
+    return devices
+
+
+class CameraManager:
+    """Thread-safe manager for Top, Bottom, and future Thermal camera streams."""
+
+    def __init__(self, rpi_bridge: Any) -> None:
+        self.rpi = rpi_bridge
+        self._lock = threading.RLock()
+
+        # Shared UI camera state
+        self.zoom: int = 1
+        self.cv_mode: str = "none"
+        self.detection_reaction: str = "none"
+        self.motion_lock: bool = True
+        self.head_light: str = "off"
+
+        self.is_recording: bool = False
+        self.recording_started_at: Optional[float] = None
+        self.recording_filename: Optional[str] = None
+
+        # Top camera hardware state
+        self._cvf: Any = None
+        self.top_connected: bool = False
+        self.top_source: str = "uninitialized"
+        self.top_error: Optional[str] = None
+        self.top_fps: float = 0.0
+        self._top_latest_jpeg: Optional[bytes] = None
+        self._top_latest_low_jpeg: Optional[bytes] = None
+        self._top_viewers: int = 0
+        self._top_frame_cond = threading.Condition()
+
+        # Bottom camera hardware state
+        self._bottom_cap: Any = None
+        self._bottom_picam2: Any = None
+        self.bottom_connected: bool = False
+        self.bottom_source: Optional[str] = None
+        self.bottom_error: Optional[str] = None
+        self.bottom_fps: float = 0.0
+        self._bottom_latest_jpeg: Optional[bytes] = None
+        self._bottom_viewers: int = 0
+        self._bottom_frame_cond = threading.Condition()
+
+        self.simulation_mode: bool = (os.environ.get("UGV_MOCK") == "1") or (not self.rpi.hardware_connected and os.name == "nt")
+
+        self._init_top_camera()
+        self._init_bottom_camera()
+
+        threading.Thread(target=self._top_producer_loop, daemon=True, name="ugv-cam-top").start()
+        threading.Thread(target=self._bottom_producer_loop, daemon=True, name="ugv-cam-bottom").start()
+
+    def _init_top_camera(self) -> None:
+        if self.simulation_mode:
+            self.top_connected = True
+            self.top_source = "simulation:top"
+            self.top_error = None
+            return
+
+        # Check if Picamera2 CSI cameras exist on Raspberry Pi so cv_ctrl doesn't mistakenly pick USB over CSI
+        csi_count = 0
+        try:
+            from picamera2 import Picamera2
+            csi_info = Picamera2.global_camera_info()
+            csi_count = len(csi_info) if csi_info else 0
+        except Exception:
+            csi_count = 0
+
+        try:
+            import cv_ctrl
+            orig_detect = cv_ctrl.OpencvFuncs.usb_camera_detection
+            if csi_count >= 1 and os.environ.get("UGV_TOP_CAM") != "usb":
+                cv_ctrl.OpencvFuncs.usb_camera_detection = lambda _self: False
+            try:
+                cvf = cv_ctrl.OpencvFuncs(str(RPI_ROOT), self.rpi)
+            finally:
+                cv_ctrl.OpencvFuncs.usb_camera_detection = orig_detect
+
+            cvf.photo_path = str(PHOTOS_DIR) + os.sep
+            cvf.video_path = str(VIDEOS_DIR) + os.sep
+            self._cvf = cvf
+            self.top_connected = True
+            self.top_source = "usb:/dev/video0" if getattr(cvf, "usb_camera_connected", False) else "csi:picamera2:0"
+            self.top_error = None
+            return
+        except Exception as exc:
+            self._cvf = None
+            self.top_error = f"אתחול מצלמה ראשית דרך cv_ctrl נכשל: {exc}"
+
+        # Fallback: direct OpenCV USB camera if cv_ctrl / picamera2 wasn't available
+        if cv2 is not None:
+            usb_devs = _list_linux_usb_video_devices()
+            target: Any = usb_devs[0] if usb_devs else 0
+            cap = cv2.VideoCapture(target)
+            if cap.isOpened():
+                cfg = config_manager.data.get("video", {})
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(cfg.get("default_res_w", 640)))
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(cfg.get("default_res_h", 480)))
+                self._cvf = cap
+                self.top_connected = True
+                self.top_source = f"opencv:{target}"
+                self.top_error = None
+                return
+            cap.release()
+
+        self.top_connected = False
+
+    def _init_bottom_camera(self) -> None:
+        with self._lock:
+            self._release_bottom_locked()
+
+            if self.simulation_mode:
+                self.bottom_connected = True
+                self.bottom_source = "simulation:bottom"
+                self.bottom_error = None
+                return
+
+            env_bottom = os.environ.get("UGV_BOTTOM_CAM")
+            # 1. Check dual-CSI on Raspberry Pi 5 if top is CSI 0
+            if (not env_bottom or env_bottom == "csi:1") and self.top_source.startswith("csi:"):
+                try:
+                    from picamera2 import Picamera2
+                    csi_info = Picamera2.global_camera_info()
+                    if csi_info and len(csi_info) >= 2:
+                        cfg = config_manager.data.get("video", {})
+                        w = int(cfg.get("default_res_w", 640))
+                        h = int(cfg.get("default_res_h", 480))
+                        picam = Picamera2(1)
+                        picam.configure(picam.create_video_configuration(main={"format": "XRGB8888", "size": (w, h)}))
+                        picam.start()
+                        self._bottom_picam2 = picam
+                        self.bottom_connected = True
+                        self.bottom_source = "csi:picamera2:1"
+                        self.bottom_error = None
+                        return
+                except Exception:
+                    self._bottom_picam2 = None
+
+            # 2. Check USB V4L2 video capture devices
+            if cv2 is not None:
+                exclude_idx = 0 if "video0" in self.top_source or self.top_source == "opencv:0" else None
+                candidates = [env_bottom] if env_bottom else _list_linux_usb_video_devices(exclude_index=exclude_idx)
+                for dev in candidates:
+                    if not dev:
+                        continue
+                    cap = cv2.VideoCapture(dev)
+                    if cap.isOpened():
+                        ok, _ = cap.read()
+                        if ok:
+                            cfg = config_manager.data.get("video", {})
+                            cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(cfg.get("default_res_w", 640)))
+                            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(cfg.get("default_res_h", 480)))
+                            self._bottom_cap = cap
+                            self.bottom_connected = True
+                            self.bottom_source = f"usb:{dev}"
+                            self.bottom_error = None
+                            return
+                    cap.release()
+
+            self.bottom_connected = False
+            self.bottom_source = None
+            self.bottom_error = "המצלמה התחתונה לא מזוהה כרגע. בדוק חיבור USB/CSI פיזי."
+
+    def _release_bottom_locked(self) -> None:
+        if self._bottom_cap is not None:
+            try:
+                self._bottom_cap.release()
+            except Exception:
+                pass
+            self._bottom_cap = None
+        if self._bottom_picam2 is not None:
+            try:
+                self._bottom_picam2.stop()
+                self._bottom_picam2.close()
+            except Exception:
+                pass
+            self._bottom_picam2 = None
+
+    def reconnect_camera(self, cam_id: str) -> Dict[str, Any]:
+        if cam_id == "thermal":
+            return {
+                "ok": False,
+                "connected": False,
+                "message": "המצלמה הטרמית שמורה לחיבור עתידי ואינה מחוברת בגרסה זו.",
+            }
+        if cam_id == "top":
+            with self._lock:
+                self._init_top_camera()
+            return {
+                "ok": self.top_connected,
+                "connected": self.top_connected,
+                "message": "המצלמה העליונה מחוברת." if self.top_connected else (self.top_error or "המצלמה העליונה לא זמינה."),
+            }
+        if cam_id == "bottom":
+            self._init_bottom_camera()
+            return {
+                "ok": self.bottom_connected,
+                "connected": self.bottom_connected,
+                "message": "המצלמה התחתונה חוברה בהצלחה." if self.bottom_connected else (self.bottom_error or "המצלמה התחתונה לא נמצאה."),
+            }
+        raise ValueError(f"מזהה מצלמה לא מוכר: {cam_id}")
+
+    # --- Simulation frame generator (for Windows/dev testing without Pi hardware) ---
+    def _build_simulation_jpeg(self, cam_id: str, low_quality: bool = False) -> bytes:
+        w, h = (320, 180) if low_quality else (640, 360)
+        ts = time.strftime("%H:%M:%S")
+        pan = self.rpi.pan_angle
+        tilt = self.rpi.tilt_angle
+
+        if Image is not None and ImageDraw is not None:
+            bg = (14, 24, 38) if cam_id == "top" else (18, 28, 34)
+            img = Image.new("RGB", (w, h), bg)
+            draw = ImageDraw.Draw(img)
+            # Subtle horizon & tactical reticle
+            horizon_y = int(h * 0.5 + (tilt * 1.5))
+            horizon_y = max(20, min(h - 20, horizon_y))
+            draw.line([(0, horizon_y), (w, horizon_y)], fill=(38, 62, 92), width=1)
+            cx = int(w * 0.5 + (pan * 1.1))
+            cx = max(30, min(w - 30, cx))
+            cy = h // 2
+            r = 22 if not low_quality else 12
+            draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline=(56, 189, 248), width=2)
+            draw.line([(cx - r - 10, cy), (cx - 6, cy)], fill=(56, 189, 248), width=1)
+            draw.line([(cx + 6, cy), (cx + r + 10, cy)], fill=(56, 189, 248), width=1)
+            draw.text((14, 12), f"UGV BEAST [{cam_id.upper()}] SIM • {ts} • x{self.zoom} • CV:{self.cv_mode}", fill=(167, 184, 207))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=55 if low_quality else 78)
+            return buf.getvalue()
+        return b""
+
+    def _crop_digital_zoom(self, frame: Any) -> Any:
+        if self.zoom <= 1 or np is None:
+            return frame
+        h, w = frame.shape[:2]
+        half_w = int((w / self.zoom) / 2)
+        half_h = int((h / self.zoom) / 2)
+        cx, cy = w // 2, h // 2
+        cropped = frame[max(0, cy - half_h): min(h, cy + half_h), max(0, cx - half_w): min(w, cx + half_w)]
+        if cv2 is not None and cropped.size > 0:
+            return cv2.resize(cropped, (w, h), interpolation=cv2.INTER_LINEAR)
+        return cropped
+
+    # --- Producer Loops (pause automatically when 0 viewers to save Pi CPU!) ---
+    def _top_producer_loop(self) -> None:
+        fps_counter = 0
+        fps_ts = time.time()
+        while True:
+            should_run = (
+                self._top_viewers > 0
+                or self.is_recording
+                or self.cv_mode != "none"
+            )
+            if not should_run or not self.top_connected:
+                self.top_fps = 0.0
+                time.sleep(0.15)
+                continue
+
+            jpeg_bytes: Optional[bytes] = None
+            low_jpeg_bytes: Optional[bytes] = None
+
+            try:
+                if self.simulation_mode:
+                    jpeg_bytes = self._build_simulation_jpeg("top", low_quality=False)
+                    low_jpeg_bytes = self._build_simulation_jpeg("top", low_quality=True)
+                    time.sleep(0.05)  # ~20 FPS in simulation
+                elif self._cvf is not None and hasattr(self._cvf, "frame_process"):
+                    jpeg_bytes = self._cvf.frame_process()
+                    self.top_fps = float(getattr(self._cvf, "video_fps", self.top_fps) or self.top_fps)
+                    if getattr(self._cvf, "pan_angle", None) is not None and self.cv_mode != "none":
+                        self.rpi.pan_angle = round(float(self._cvf.pan_angle), 1)
+                        self.rpi.tilt_angle = round(float(self._cvf.tilt_angle), 1)
+                elif self._cvf is not None and cv2 is not None and hasattr(self._cvf, "read"):
+                    ok, frame = self._cvf.read()
+                    if ok and frame is not None:
+                        frame = self._crop_digital_zoom(frame)
+                        ret, enc = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                        if ret:
+                            jpeg_bytes = enc.tobytes()
+                        small = cv2.resize(frame, (320, 240))
+                        ret_s, enc_s = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 50])
+                        if ret_s:
+                            low_jpeg_bytes = enc_s.tobytes()
+                    else:
+                        time.sleep(0.1)
+            except Exception as exc:
+                self.top_error = str(exc)
+                time.sleep(0.25)
+
+            if jpeg_bytes:
+                fps_counter += 1
+                now = time.time()
+                if now - fps_ts >= 1.5:
+                    self.top_fps = round(fps_counter / (now - fps_ts), 1)
+                    fps_counter = 0
+                    fps_ts = now
+
+                with self._top_frame_cond:
+                    self._top_latest_jpeg = jpeg_bytes
+                    self._top_latest_low_jpeg = low_jpeg_bytes or jpeg_bytes
+                    self._top_frame_cond.notify_all()
+
+    def _bottom_producer_loop(self) -> None:
+        fps_counter = 0
+        fps_ts = time.time()
+        while True:
+            if self._bottom_viewers <= 0 or not self.bottom_connected:
+                self.bottom_fps = 0.0
+                time.sleep(0.2)
+                continue
+
+            jpeg_bytes: Optional[bytes] = None
+            try:
+                if self.simulation_mode:
+                    jpeg_bytes = self._build_simulation_jpeg("bottom", low_quality=False)
+                    time.sleep(0.066)  # ~15 FPS
+                elif self._bottom_picam2 is not None and cv2 is not None:
+                    frame = self._bottom_picam2.capture_array()
+                    frame = self._crop_digital_zoom(frame)
+                    ret, enc = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                    if ret:
+                        jpeg_bytes = enc.tobytes()
+                elif self._bottom_cap is not None and cv2 is not None:
+                    ok, frame = self._bottom_cap.read()
+                    if ok and frame is not None:
+                        frame = self._crop_digital_zoom(frame)
+                        ret, enc = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                        if ret:
+                            jpeg_bytes = enc.tobytes()
+                    else:
+                        self.bottom_connected = False
+                        self.bottom_error = "אבד קשר עם המצלמה התחתונה."
+                        time.sleep(0.5)
+            except Exception as exc:
+                self.bottom_error = str(exc)
+                time.sleep(0.3)
+
+            if jpeg_bytes:
+                fps_counter += 1
+                now = time.time()
+                if now - fps_ts >= 1.5:
+                    self.bottom_fps = round(fps_counter / (now - fps_ts), 1)
+                    fps_counter = 0
+                    fps_ts = now
+                with self._bottom_frame_cond:
+                    self._bottom_latest_jpeg = jpeg_bytes
+                    self._bottom_frame_cond.notify_all()
+
+    # --- MJPEG Stream Generators ---
+    def stream_camera(self, cam_id: str, low_quality: bool = False) -> Generator[bytes, None, None]:
+        if cam_id == "top":
+            with self._lock:
+                self._top_viewers += 1
+            try:
+                while self.top_connected:
+                    with self._top_frame_cond:
+                        self._top_frame_cond.wait(timeout=1.0)
+                        frame = self._top_latest_low_jpeg if low_quality else self._top_latest_jpeg
+                    if frame:
+                        yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+                        if low_quality:
+                            time.sleep(0.08)  # Throttle PiP / low-RSSI stream bandwidth
+            finally:
+                with self._lock:
+                    self._top_viewers = max(0, self._top_viewers - 1)
+
+        elif cam_id == "bottom":
+            with self._lock:
+                self._bottom_viewers += 1
+            try:
+                while self.bottom_connected:
+                    with self._bottom_frame_cond:
+                        self._bottom_frame_cond.wait(timeout=1.0)
+                        frame = self._bottom_latest_jpeg
+                    if frame:
+                        yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+                        if low_quality:
+                            time.sleep(0.08)
+            finally:
+                with self._lock:
+                    self._bottom_viewers = max(0, self._bottom_viewers - 1)
+
+    # --- Controls: Capture, Record, Zoom, CV, Head Light ---
+    def capture_photo(self, cam_id: str = "top") -> Dict[str, Any]:
+        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")[:-3]
+        filename = f"photo_{cam_id}_{ts}.jpg"
+        out_path = PHOTOS_DIR / filename
+
+        jpeg_data: Optional[bytes] = None
+        if cam_id == "bottom":
+            if not self.bottom_connected:
+                raise RuntimeError("המצלמה התחתונה אינה מחוברת כרגע.")
+            jpeg_data = self._bottom_latest_jpeg
+            if not jpeg_data and self.simulation_mode:
+                jpeg_data = self._build_simulation_jpeg("bottom")
+        else:
+            if not self.top_connected:
+                raise RuntimeError("המצלמה העליונה אינה מחוברת כרגע.")
+            jpeg_data = self._top_latest_jpeg
+            if not jpeg_data:
+                if self.simulation_mode:
+                    jpeg_data = self._build_simulation_jpeg("top")
+                elif self._cvf is not None and hasattr(self._cvf, "frame_process"):
+                    jpeg_data = self._cvf.frame_process()
+
+        if not jpeg_data:
+            raise RuntimeError("לא התקבל פריים מהמצלמה לצילום. נסה שוב בעוד רגע.")
+
+        out_path.write_bytes(jpeg_data)
+        self.rpi.refresh_storage_stats()
+        return {
+            "ok": True,
+            "filename": filename,
+            "url": f"/api/media/photos/{filename}",
+            "message": "התמונה נשמרה בהצלחה",
+        }
+
+    def set_recording(self, start: bool) -> Dict[str, Any]:
+        with self._lock:
+            if start and not self.is_recording:
+                if not self.top_connected:
+                    raise RuntimeError("לא ניתן להתחיל הקלטה כשהמצלמה העליונה מנותקת.")
+                self.is_recording = True
+                self.recording_started_at = time.time()
+                ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                self.recording_filename = f"video_{ts}.mp4"
+                if self._cvf is not None and hasattr(self._cvf, "video_record"):
+                    self._cvf.video_path = str(VIDEOS_DIR) + os.sep
+                    self._cvf.video_record(True)
+            elif not start and self.is_recording:
+                self.is_recording = False
+                self.recording_started_at = None
+                if self._cvf is not None and hasattr(self._cvf, "video_record"):
+                    self._cvf.video_record(False)
+                self.rpi.refresh_storage_stats()
+        return self.get_status()
+
+    def set_zoom(self, zoom_level: int) -> int:
+        if zoom_level not in (1, 2, 4):
+            raise ValueError("רמת הזום חייבת להיות 1, 2 או 4.")
+        with self._lock:
+            self.zoom = zoom_level
+            if self._cvf is not None and hasattr(self._cvf, "scale_ctrl"):
+                self._cvf.scale_ctrl(zoom_level)
+        return self.zoom
+
+    def set_cv_mode(self, mode: str) -> str:
+        if mode not in CV_MODE_TO_CONFIG_KEY:
+            raise ValueError(f"מצב ראייה ממוחשבת לא חוקי: {mode}")
+        code_map = config_manager.data.get("code", {})
+        code_val = code_map.get(CV_MODE_TO_CONFIG_KEY[mode], 10301)
+        with self._lock:
+            self.cv_mode = mode
+            if self._cvf is not None and hasattr(self._cvf, "set_cv_mode"):
+                self._cvf.set_cv_mode(code_val)
+        return self.cv_mode
+
+    def set_detection_reaction(self, reaction: str) -> str:
+        if reaction not in REACTION_TO_CONFIG_KEY:
+            raise ValueError(f"תגובת זיהוי לא חוקית: {reaction}")
+        code_map = config_manager.data.get("code", {})
+        code_val = code_map.get(REACTION_TO_CONFIG_KEY[reaction], 10401)
+        with self._lock:
+            self.detection_reaction = reaction
+            if self._cvf is not None and hasattr(self._cvf, "set_detection_reaction"):
+                self._cvf.set_detection_reaction(code_val)
+        return self.detection_reaction
+
+    def set_motion_lock(self, locked: bool) -> bool:
+        with self._lock:
+            self.motion_lock = bool(locked)
+            if self._cvf is not None and hasattr(self._cvf, "set_movtion_lock"):
+                self._cvf.set_movtion_lock(self.motion_lock)
+        return self.motion_lock
+
+    def set_head_light(self, mode: str) -> str:
+        if mode not in HEAD_LIGHT_TO_INT:
+            raise ValueError("מצב תאורת ראש חייב להיות off, auto או on.")
+        mode_int = HEAD_LIGHT_TO_INT[mode]
+        with self._lock:
+            self.head_light = mode
+            if self._cvf is not None and hasattr(self._cvf, "head_light_ctrl"):
+                self._cvf.head_light_ctrl(mode_int)
+            else:
+                pwm = 255 if mode == "on" else 0
+                self.rpi.lights_ctrl(self.rpi.base_light_status, pwm)
+        return self.head_light
+
+    def set_video_quality(self, quality: int) -> None:
+        q = max(10, min(95, int(quality)))
+        if self._cvf is not None and hasattr(self._cvf, "set_video_quality"):
+            self._cvf.set_video_quality(q)
+
+    def select_target_color(self, color_name: str) -> None:
+        if self._cvf is not None and hasattr(self._cvf, "selet_target_color"):
+            self._cvf.selet_target_color(color_name)
+
+    def emergency_halt_cv(self) -> None:
+        if self._cvf is not None:
+            if hasattr(self._cvf, "mission_stop"):
+                self._cvf.mission_stop()
+            if self.cv_mode == "auto":
+                self.set_cv_mode("none")
+
+    def get_status(self) -> Dict[str, Any]:
+        rec_sec = int(time.time() - self.recording_started_at) if (self.is_recording and self.recording_started_at) else 0
+        return {
+            "zoom": self.zoom,
+            "cv_mode": self.cv_mode,
+            "detection_reaction": self.detection_reaction,
+            "motion_lock": self.motion_lock,
+            "head_light": self.head_light,
+            "recording": {
+                "active": self.is_recording,
+                "duration_sec": rec_sec,
+                "filename": self.recording_filename,
+            },
+            "cameras": {
+                "top": {
+                    "id": "top",
+                    "name": "מצלמה עליונה",
+                    "connected": self.top_connected,
+                    "future_placeholder": False,
+                    "fps": self.top_fps,
+                    "source": self.top_source,
+                    "error": self.top_error,
+                    "stream_url": "/api/cameras/top/stream",
+                },
+                "bottom": {
+                    "id": "bottom",
+                    "name": "מצלמה תחתונה",
+                    "connected": self.bottom_connected,
+                    "future_placeholder": False,
+                    "fps": self.bottom_fps,
+                    "source": self.bottom_source,
+                    "error": None if self.bottom_connected else (self.bottom_error or "לא מחוברת כרגע"),
+                    "stream_url": "/api/cameras/bottom/stream",
+                },
+                "thermal": {
+                    "id": "thermal",
+                    "name": "מצלמה טרמית",
+                    "connected": False,
+                    "future_placeholder": True,
+                    "fps": 0.0,
+                    "source": None,
+                    "error": "המצלמה הטרמית אינה מחוברת בגרסה זו (מוכן לחיבור עתידי).",
+                    "stream_url": None,
+                    "temps": {"min": None, "center": None, "max": None},
+                },
+            },
+        }

@@ -1,0 +1,221 @@
+/* ==========================================================================
+   LOCAL MONOSPACE FONT (Offline-First — served directly from Raspberry Pi)
+   ========================================================================== */
+@font-face {
+  font-family: 'Source Code Pro';
+  src: url('/fonts/SourceCodePro-Regular.otf.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Source Code Pro';
+  src: url('/fonts/SourceCodePro-Bold.otf.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* ==========================================================================
+   LAYER 1: REFERENCE TOKENS (ערכים גולמיים — לא לשימוש ישיר ברכיבים)
+   Based on Design_input/UGV_Beast_UI_Specification.md §8.1
+   ========================================================================== */
+:root {
+  /* Neutrals (Cool Slate with ~218deg brand tint) */
+  --ref-slate-950: #0B0F17;
+  --ref-slate-900: #121824;
+  --ref-slate-850: #1A2333;
+  --ref-slate-800: #243046;
+  --ref-slate-700: #3B495E;
+  --ref-slate-600: #4B5B72;
+  --ref-slate-500: #64748B;
+  --ref-slate-450: #6E829F;
+  --ref-slate-400: #90A3BD;
+  --ref-slate-300: #A7B8CF;
+  --ref-slate-200: #DCE4F0;
+  --ref-slate-100: #E9EEF6;
+  --ref-slate-50:  #F4F6FA;
+  --ref-white:     #FFFFFF;
+  --ref-ink-dark:  #EEF2F7;
+  --ref-ink-light: #0F172A;
+
+  /* Action (Signal Blue — single action accent across the entire UI) */
+  --ref-blue-300: #7DD3FC;
+  --ref-blue-400: #38BDF8;
+  --ref-blue-700: #0369A1;
+  --ref-blue-800: #075985;
+  --ref-blue-950: #06131F;
+
+  /* Semantic Status Colors */
+  --ref-green-400: #34D399;
+  --ref-green-700: #136B30;
+  --ref-amber-400: #FBBF24;
+  --ref-amber-700: #A14607;
+  --ref-red-400:   #F87171;
+  --ref-red-600:   #DC2626;
+  --ref-red-700:   #C81E1E;
+  --ref-red-750:   #B91C1C;
+
+  /* Spacing (Strict 8px scale; 4px & 12px inside components only) */
+  --ref-space-1: 4px;
+  --ref-space-2: 8px;
+  --ref-space-3: 12px;
+  --ref-space-4: 16px;
+  --ref-space-6: 24px;
+  --ref-space-8: 32px;
+  --ref-space-12: 48px;
+  --ref-space-16: 64px;
+
+  /* Concentric Radii (3-step + pill) */
+  --ref-radius-sm: 8px;
+  --ref-radius-md: 16px;
+  --ref-radius-lg: 24px;
+  --ref-radius-pill: 9999px;
+
+  /* Typography (6 distinct steps, 3 weights: 400 / 600 / 700) */
+  --ref-font-ui: 'Heebo', -apple-system, BlinkMacSystemFont, 'SF Pro Hebrew', 'Roboto', 'Segoe UI', Arial, sans-serif;
+  --ref-font-mono: 'Source Code Pro', ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  --ref-type-caption:  0.875rem;   /* 14px */
+  --ref-type-body:     1.0625rem;  /* 17px — mandatory Hebrew body minimum */
+  --ref-type-subtitle: 1.25rem;    /* 20px */
+  --ref-type-title:    1.5rem;     /* 24px */
+  --ref-type-display:  2rem;       /* 32px */
+  --ref-type-hero-xl:  2.5rem;     /* 40px */
+
+  /* Motion */
+  --ref-motion-micro: 120ms;
+  --ref-motion-standard: 240ms;
+  --ref-motion-emphasized: 350ms;
+  --ref-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* ==========================================================================
+   LAYER 2: SYSTEM / SEMANTIC TOKENS
+   ========================================================================== */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --sys-surface-base:        var(--ref-slate-950);
+  --sys-surface-panel:       var(--ref-slate-900);
+  --sys-surface-elevated:    var(--ref-slate-850);
+  --sys-surface-interactive: var(--ref-slate-800);
+
+  --sys-text-primary:   var(--ref-ink-dark);
+  --sys-text-secondary: var(--ref-slate-300);
+  --sys-text-muted:     var(--ref-slate-400);
+
+  --sys-border-subtle: rgba(148, 163, 184, 0.16);
+  --sys-border-strong: var(--ref-slate-450);
+
+  --sys-action:        var(--ref-blue-400);
+  --sys-action-hover:  var(--ref-blue-300);
+  --sys-on-action:     var(--ref-blue-950);
+  --sys-action-subtle: #0E2438;
+
+  --sys-success:        var(--ref-green-400);
+  --sys-success-subtle: #0E2A22;
+  --sys-warning:        var(--ref-amber-400);
+  --sys-warning-subtle: #2C210B;
+  --sys-danger:         var(--ref-red-400);
+  --sys-danger-solid:   var(--ref-red-600);
+  --sys-danger-hover:   #B91C1C;
+  --sys-danger-subtle:  #321419;
+  --sys-on-danger:      var(--ref-white);
+
+  --sys-glass-nav-bg: rgba(18, 24, 36, 0.86);
+  --sys-glass-hud-bg: rgba(11, 15, 23, 0.72);
+  --sys-glass-blur:   16px;
+  --sys-shadow-card:  none;
+  --sys-shadow-float: 0 12px 32px rgba(0, 0, 0, 0.45);
+
+  /* 2D SLAM & LiDAR Canvas Palette (§6.3) */
+  --map-unknown:  #161D2B;
+  --map-free:     #243046;
+  --map-grid:     rgba(148, 163, 184, 0.12);
+  --map-occupied: #E2E8F0;
+  --map-lidar:    #22D3EE;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --sys-surface-base:        var(--ref-slate-50);
+  --sys-surface-panel:       var(--ref-white);
+  --sys-surface-elevated:    var(--ref-slate-100);
+  --sys-surface-interactive: var(--ref-slate-200);
+
+  --sys-text-primary:   var(--ref-ink-light);
+  --sys-text-secondary: var(--ref-slate-700);
+  --sys-text-muted:     var(--ref-slate-600);
+
+  --sys-border-subtle: rgba(15, 23, 42, 0.10);
+  --sys-border-strong: var(--ref-slate-500);
+
+  --sys-action:        var(--ref-blue-700);
+  --sys-action-hover:  var(--ref-blue-800);
+  --sys-on-action:     var(--ref-white);
+  --sys-action-subtle: #E0F2FE;
+
+  --sys-success:        var(--ref-green-700);
+  --sys-success-subtle: #DCFCE7;
+  --sys-warning:        var(--ref-amber-700);
+  --sys-warning-subtle: #FEF3C7;
+  --sys-danger:         var(--ref-red-750);
+  --sys-danger-solid:   var(--ref-red-700);
+  --sys-danger-hover:   #991B1B;
+  --sys-danger-subtle:  #FEE2E2;
+  --sys-on-danger:      var(--ref-white);
+
+  --sys-glass-nav-bg: rgba(244, 246, 250, 0.88);
+  --sys-glass-hud-bg: rgba(11, 15, 23, 0.72); /* HUD over live video stays dark-scrimmed */
+  --sys-glass-blur:   16px;
+  --sys-shadow-card:  0 1px 3px rgba(15, 23, 42, 0.08);
+  --sys-shadow-float: 0 8px 24px rgba(15, 23, 42, 0.14);
+
+  --map-unknown:  #D5DCE6;
+  --map-free:     #FFFFFF;
+  --map-grid:     rgba(15, 23, 42, 0.10);
+  --map-occupied: #0F172A;
+  --map-lidar:    #0284C7;
+}
+
+/* Accessibility overrides: Reduced Transparency & High Contrast (AUI-03) */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root,
+  [data-theme="dark"],
+  [data-theme="light"] {
+    --sys-glass-nav-bg: var(--sys-surface-panel);
+    --sys-glass-hud-bg: #0B0F17;
+    --sys-glass-blur:   0px;
+  }
+}
+
+/* Accessibility overrides: Reduced Motion (AUI-43, WUI-47) */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ref-motion-micro: 120ms;
+    --ref-motion-standard: 120ms;
+    --ref-motion-emphasized: 120ms;
+  }
+}
+
+/* ==========================================================================
+   LAYER 3: COMPONENT TOKENS
+   ========================================================================== */
+:root {
+  --cmp-btn-primary-bg: var(--sys-action);
+  --cmp-btn-primary-fg: var(--sys-on-action);
+  --cmp-btn-radius:     var(--ref-radius-sm);
+  --cmp-estop-bg:       var(--sys-danger-solid);
+  --cmp-estop-fg:       var(--sys-on-danger);
+  --cmp-card-bg:        var(--sys-surface-panel);
+  --cmp-card-radius:    var(--ref-radius-md);
+  --cmp-sheet-bg:       var(--sys-surface-elevated);
+  --cmp-sheet-radius:   var(--ref-radius-lg);
+  --cmp-topbar-height:  56px;
+  --cmp-sidebar-width:  224px;
+  --cmp-rail-width:     80px;
+  --cmp-tabbar-height:  64px;
+  --cmp-touch-min:      48px;
+  --cmp-focus-ring:     2px solid var(--sys-action);
+}

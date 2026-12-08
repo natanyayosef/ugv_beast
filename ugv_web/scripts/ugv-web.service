@@ -1,0 +1,15 @@
+[Unit]
+Description=UGV Beast Unified Web & PWA Interface
+After=network.target sound.target
+
+[Service]
+Type=simple
+User=ws
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=UGV_WEB_PORT=5000
+ExecStart=/home/ws/ugv_beast/ugv_web/scripts/start_web.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

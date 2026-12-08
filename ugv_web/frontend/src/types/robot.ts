@@ -1,0 +1,165 @@
+export type RouteId = 'control' | 'map' | 'cameras' | 'media' | 'system';
+
+export type ThemePreference = 'auto' | 'dark' | 'light';
+
+export type SpeedMode = 'slow' | 'normal' | 'fast';
+
+export type CameraId = 'top' | 'bottom' | 'thermal';
+
+export type HeadLightMode = 'off' | 'auto' | 'on';
+
+export type CvMode =
+  | 'none'
+  | 'motion'
+  | 'face'
+  | 'objects'
+  | 'color'
+  | 'mp_hand'
+  | 'mp_face'
+  | 'mp_pose'
+  | 'auto';
+
+export type DetectionReaction = 'none' | 'capture' | 'record';
+
+export interface BatterySummary {
+  voltage: number;
+  percent: number;
+  level: 'ok' | 'low' | 'critical';
+}
+
+export interface TelemetrySnapshot {
+  timestamp: number;
+  hardware_connected: boolean;
+  hardware_mode: 'hardware' | 'simulation';
+  serial_port: string;
+  battery: BatterySummary;
+  sbc: {
+    cpu: number;
+    ram: number;
+    temp: number;
+    uptime_sec: number;
+  };
+  network: {
+    rssi: number;
+    wifi_mode: string;
+    wlan_ip: string | null;
+    eth0_ip: string | null;
+  };
+  motion: {
+    speed_mode: SpeedMode;
+    cmd_left: number;
+    cmd_right: number;
+    wheel_left: number;
+    wheel_right: number;
+    odom_left_m: number;
+    odom_right_m: number;
+  };
+  gimbal: {
+    pan: number;
+    tilt: number;
+  };
+  imu: {
+    roll: number;
+    pitch: number;
+    yaw: number;
+    gx: number;
+    gy: number;
+    gz: number;
+  };
+  lights: {
+    base_on: boolean;
+    base_pwm: number;
+    head_pwm: number;
+  };
+  storage: {
+    photos_count: number;
+    photos_size_mb: number;
+    videos_count: number;
+    videos_size_mb: number;
+  };
+}
+
+export interface EStopStatus {
+  estop_active: boolean;
+  reason: string | null;
+  timestamp: number | null;
+}
+
+export interface CameraInfo {
+  id: CameraId;
+  name: string;
+  connected: boolean;
+  future_placeholder: boolean;
+  fps: number;
+  source: string | null;
+  error: string | null;
+  stream_url: string | null;
+  temps?: {
+    min: number | null;
+    center: number | null;
+    max: number | null;
+  };
+}
+
+export interface CamerasStatus {
+  zoom: 1 | 2 | 4;
+  cv_mode: CvMode;
+  detection_reaction: DetectionReaction;
+  motion_lock: boolean;
+  head_light: HeadLightMode;
+  recording: {
+    active: boolean;
+    duration_sec: number;
+    filename: string | null;
+  };
+  cameras: Record<CameraId, CameraInfo>;
+}
+
+export interface AutonomyStatus {
+  connected: boolean;
+  future_placeholder: boolean;
+  mode: 'manual' | 'autonomous';
+  system_state: string;
+  status_label: string;
+  notice: string;
+  services: Array<{
+    id: string;
+    name: string;
+    status: 'ok' | 'warning' | 'error' | 'unconnected';
+    label: string;
+  }>;
+  pose: { x: number; y: number; yaw_deg: number };
+  saved_maps: Array<{ id: string; name: string; created_at: string }>;
+  available_missions: Array<{
+    id: string;
+    name: string;
+    description: string;
+    default_duration_sec: number;
+    enabled: boolean;
+  }>;
+}
+
+export interface MediaItem {
+  filename: string;
+  type: 'photo' | 'video';
+  format: string;
+  size_mb: number;
+  size_kb: number;
+  created_at: string;
+  url: string;
+}
+
+export interface AudioFileItem {
+  filename: string;
+  source: string;
+  deletable: boolean;
+  size_kb: number;
+}
+
+export interface ToastItem {
+  id: string;
+  kind: 'success' | 'warning' | 'danger' | 'info';
+  message: string;
+  actionLabel?: string;
+  actionRoute?: RouteId;
+}

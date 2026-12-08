@@ -1,0 +1,203 @@
+import React, { useState } from 'react';
+import { CameraOff, Flame, RefreshCw, Sparkles, Video } from 'lucide-react';
+import { apiClient } from '../../services/apiClient';
+import { cameraStore, useCameraStore } from '../../stores/cameraStore';
+import { useTelemetryStore } from '../../stores/telemetryStore';
+import { uiStore } from '../../stores/uiStore';
+import type { CameraId } from '../../types/robot';
+import { CV_MODES, formatDurationMmSs } from '../ui/CvConstants';
+
+interface CameraViewportProps {
+  cameraId: CameraId;
+  showHud?: boolean;
+  lowQuality?: boolean;
+  shortcutHint?: string;
+  compact?: boolean;
+}
+
+export const CameraViewport: React.FC<CameraViewportProps> = ({
+  cameraId,
+  showHud = true,
+  lowQuality = false,
+  shortcutHint,
+  compact = false,
+}) => {
+  const { status, streamNonce } = useCameraStore();
+  const { telemetry, wsConnected } = useTelemetryStore();
+  const [imgError, setImgError] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+
+  const cam = status.cameras[cameraId];
+  const weakWifi = telemetry.network.rssi < -75;
+  const useLow = lowQuality || weakWifi;
+
+  const cvLabel =
+    status.cv_mode !== 'none'
+      ? CV_MODES.find((m) => m.id === status.cv_mode)?.shortLabel || status.cv_mode
+      : null;
+
+  const handleReconnect = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setReconnecting(true);
+    try {
+      const res = await apiClient.reconnectCamera(cameraId);
+      setImgError(!res.connected);
+      cameraStore.bumpStreamNonce();
+      uiStore.addToast({
+        kind: res.connected ? 'success' : 'warning',
+        message: res.message,
+      });
+    } catch (err) {
+      uiStore.addToast({
+        kind: 'warning',
+        message: err instanceof Error ? err.message : 'ניסיון החיבור למצלמה נכשל.',
+      });
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
+  // 1. Future-Ready Thermal Camera Slot (intentionally unconnected per current hardware scope)
+  if (cameraId === 'thermal' || cam.future_placeholder) {
+    return (
+      <div className="camera-viewport" style={{ flexDirection: 'column', padding: '16px', gap: '12px' }}>
+        {showHud && (
+          <div className="hud-overlay-pill hud-overlay-pill--top-start">
+            <Flame size={15} strokeWidth={1.75} color="#FCA50A" />
+            <span>
+              מצלמה טרמית {shortcutHint ? `(${shortcutHint})` : ''}
+            </span>
+          </div>
+        )}
+        <Flame size={compact ? 28 : 40} strokeWidth={1.75} color="#FCA50A" />
+        <div style={{ textAlign: 'center', maxInlineSize: '36ch' }}>
+          <p className={compact ? 'type-caption' : 'type-subtitle'} style={{ color: '#EEF2F7', fontWeight: 600 }}>
+            מצלמה טרמית — מוכנה לחיבור עתידי
+          </p>
+          {!compact && (
+            <p className="type-caption" style={{ color: '#A7B8CF', marginBlockStart: '4px' }}>
+              חיישן החום אינו מחובר בגרסה זו. סקאלת Inferno וקריאות Min/Center/Max מוכנות להפעלה עתידית.
+            </p>
+          )}
+        </div>
+        <div style={{ inlineSize: compact ? '85%' : '68%', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+          <div className="inferno-bar" aria-label="סקאלת חום Inferno (מוכן לחיבור עתידי)" />
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              fontSize: '12px',
+              color: '#A7B8CF',
+            }}
+          >
+            <bdi>Min: --°C</bdi>
+            {!compact && <bdi>Center: --°C</bdi>}
+            <bdi>Max: --°C</bdi>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 2. Disconnected / Failed Camera State (Isolated Graceful Degradation — UX §6.3)
+  const isAvailable = wsConnected && cam.connected && !imgError && Boolean(cam.stream_url);
+  const streamSrc = isAvailable
+    ? `${cam.stream_url}?quality=${useLow ? 'low' : 'normal'}&n=${streamNonce}`
+    : '';
+
+  return (
+    <div className="camera-viewport">
+      {isAvailable ? (
+        <img
+          src={streamSrc}
+          alt={`זרם וידאו חי – ${cam.name}`}
+          className="camera-viewport__img"
+          onError={() => setImgError(true)}
+        />
+      ) : (
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: '10px',
+            padding: '16px',
+            textAlign: 'center',
+            color: '#A7B8CF',
+          }}
+        >
+          <CameraOff size={compact ? 26 : 38} strokeWidth={1.75} color="#F87171" />
+          <p className={compact ? 'type-caption' : 'type-body'} style={{ color: '#EEF2F7', fontWeight: 600 }}>
+            {!wsConnected
+              ? 'ממתין לחיבור לרובוט...'
+              : `${cam.name} אינה זמינה כרגע`}
+          </p>
+          {!compact && wsConnected && (
+            <p className="type-caption" style={{ maxInlineSize: '36ch' }}>
+              בדוק את החיבור הפיזי של המצלמה לרובוט. שאר המצלמות והנהיגה ממשיכות לפעול כרגיל.
+            </p>
+          )}
+          {wsConnected && (
+            <button
+              type="button"
+              className="btn btn--secondary"
+              style={{ minHeight: '38px', padding: '6px 14px', fontSize: 'var(--ref-type-caption)' }}
+              disabled={reconnecting}
+              onClick={handleReconnect}
+            >
+              <RefreshCw size={15} strokeWidth={1.75} />
+              <span>{reconnecting ? 'בודק חיבור...' : 'נסה לחבר'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Top-Start Scrim Pill (Right in RTL): Camera Name + FPS + Zoom + CV / REC */}
+      {showHud && (
+        <div className="hud-overlay-pill hud-overlay-pill--top-start">
+          <Video size={15} strokeWidth={1.75} color="#38BDF8" />
+          <span>
+            {cam.name}
+            {shortcutHint ? ` (${shortcutHint})` : ''}
+          </span>
+          {isAvailable && (
+            <>
+              <span aria-hidden="true">•</span>
+              <bdi>{Math.round(cam.fps || 0)} FPS</bdi>
+              <span aria-hidden="true">•</span>
+              <bdi>x{status.zoom}</bdi>
+            </>
+          )}
+          {cvLabel && cameraId === 'top' && (
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                color: '#38BDF8',
+                marginInlineStart: '4px',
+              }}
+            >
+              <Sparkles size={13} strokeWidth={1.75} />
+              <span>CV: {cvLabel}</span>
+            </span>
+          )}
+          {status.recording.active && cameraId === 'top' && (
+            <span style={{ color: '#F87171', fontWeight: 700, marginInlineStart: '4px' }}>
+              ● REC <bdi>{formatDurationMmSs(status.recording.duration_sec)}</bdi>
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Top-End Scrim Pill (Left in RTL): Gimbal Pan/Tilt Readout */}
+      {showHud && !compact && cameraId === 'top' && (
+        <div className="hud-overlay-pill hud-overlay-pill--top-end">
+          <bdi>
+            Pan {telemetry.gimbal.pan.toFixed(0)}° | Tilt {telemetry.gimbal.tilt.toFixed(0)}°
+          </bdi>
+        </div>
+      )}
+    </div>
+  );
+};

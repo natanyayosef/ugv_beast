@@ -1,0 +1,21 @@
+{
+  "name": "UGV Beast – מערכת שליטה וניטור",
+  "short_name": "UGV Beast",
+  "description": "ממשק פיקוד ושליטה מקומי (Offline-First) לרובוט UGV Beast",
+  "lang": "he",
+  "dir": "rtl",
+  "start_url": "/control",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0B0F17",
+  "theme_color": "#0B0F17",
+  "icons": [
+    {
+      "src": "/icons/ugv-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

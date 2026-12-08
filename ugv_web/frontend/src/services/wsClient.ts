@@ -1,0 +1,248 @@
+/**
+ * Real-time Socket.IO client with:
+ * - Automatic reconnection & connection state tracking
+ * - 12.5 Hz (80ms) drive command throttling + continuous keepalive heartbeat while held
+ * - Zero-delay priority path for Stop (L=0, R=0) and Emergency Stop (E-Stop)
+ * - Fail-safe auto-stop on tab blur / visibilitychange (UX §6.3)
+ * - Strictly metered Haptics in 3 operational events only (UI §7.2 / AUI-44)
+ */
+import { io, Socket } from 'socket.io-client';
+import type {
+  AutonomyStatus,
+  CamerasStatus,
+  CvMode,
+  DetectionReaction,
+  EStopStatus,
+  HeadLightMode,
+  SpeedMode,
+  TelemetrySnapshot,
+} from '../types/robot';
+
+export function triggerHaptic(kind: 'estop' | 'mission_done' | 'critical_alert'): void {
+  if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
+  try {
+    if (kind === 'estop') navigator.vibrate([40, 30, 60]);
+    else if (kind === 'mission_done') navigator.vibrate([20]);
+    else if (kind === 'critical_alert') navigator.vibrate([30, 50, 30]);
+  } catch {
+    // Ignore on unsupported browsers (e.g. iOS Safari)
+  }
+}
+
+export interface SnapshotPayload {
+  telemetry: TelemetrySnapshot;
+  estop: EStopStatus;
+  cameras: CamerasStatus;
+  autonomy?: AutonomyStatus;
+}
+
+type Listener<T> = (data: T) => void;
+
+class RobotWsClient {
+  private socket: Socket | null = null;
+  private driveInterval: number | null = null;
+  private activeVx = 0;
+  private activeOmega = 0;
+  private lastDriveSentAt = 0;
+  private lastGimbalSentAt = 0;
+  private wasDrivingBeforeBlur = false;
+
+  public connected = false;
+  public lastSeenTime: string | null = null;
+
+  private connListeners = new Set<Listener<boolean>>();
+  private telemetryListeners = new Set<Listener<SnapshotPayload>>();
+  private safetyListeners = new Set<Listener<{ type: string; message?: string; reason?: string }>>();
+
+  connect(): void {
+    if (this.socket) return;
+
+    this.socket = io({
+      transports: ['websocket', 'polling'],
+      reconnection: true,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 3000,
+    });
+
+    this.socket.on('connect', () => {
+      this.connected = true;
+      this.lastSeenTime = new Date().toLocaleTimeString('he-IL', { hour12: false });
+      this.connListeners.forEach((cb) => cb(true));
+    });
+
+    this.socket.on('disconnect', () => {
+      this.connected = false;
+      this.stopDriveLoop(false);
+      triggerHaptic('critical_alert');
+      this.connListeners.forEach((cb) => cb(false));
+    });
+
+    this.socket.on('snapshot', (data: SnapshotPayload) => {
+      this.lastSeenTime = new Date().toLocaleTimeString('he-IL', { hour12: false });
+      this.telemetryListeners.forEach((cb) => cb(data));
+    });
+
+    this.socket.on('telemetry', (data: SnapshotPayload) => {
+      this.lastSeenTime = new Date().toLocaleTimeString('he-IL', { hour12: false });
+      this.telemetryListeners.forEach((cb) => cb(data));
+    });
+
+    this.socket.on('estop_state', (estop: EStopStatus) => {
+      this.safetyListeners.forEach((cb) =>
+        cb({
+          type: estop.estop_active ? 'estop_triggered' : 'estop_cleared',
+          reason: estop.reason || undefined,
+        })
+      );
+    });
+
+    this.socket.on('safety_event', (evt: { type: string; message?: string; reason?: string }) => {
+      this.safetyListeners.forEach((cb) => cb(evt));
+    });
+
+    // Fail-safe auto-stop when tab loses visibility or window blurs (UX §6.3)
+    if (typeof window !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          if (Math.abs(this.activeVx) > 0.01 || Math.abs(this.activeOmega) > 0.01) {
+            this.wasDrivingBeforeBlur = true;
+          }
+          this.sendImmediateStop();
+        } else if (this.wasDrivingBeforeBlur) {
+          this.wasDrivingBeforeBlur = false;
+          this.safetyListeners.forEach((cb) =>
+            cb({ type: 'blur_autostop', message: 'הנהיגה נעצרה אוטומטית ביציאה מהמסך.' })
+          );
+        }
+      });
+
+      window.addEventListener('blur', () => {
+        if (Math.abs(this.activeVx) > 0.01 || Math.abs(this.activeOmega) > 0.01) {
+          this.sendImmediateStop();
+        }
+      });
+    }
+  }
+
+  reconnectNow(): void {
+    if (this.socket && !this.socket.connected) {
+      this.socket.connect();
+    }
+  }
+
+  onConnectionChange(cb: Listener<boolean>): () => void {
+    this.connListeners.add(cb);
+    return () => this.connListeners.delete(cb);
+  }
+
+  onTelemetry(cb: Listener<SnapshotPayload>): () => void {
+    this.telemetryListeners.add(cb);
+    return () => this.telemetryListeners.delete(cb);
+  }
+
+  onSafetyEvent(cb: Listener<{ type: string; message?: string; reason?: string }>): () => void {
+    this.safetyListeners.add(cb);
+    return () => this.safetyListeners.delete(cb);
+  }
+
+  /**
+   * Sets desired normalized velocity (vx in [-1,1], omega in [-1,1] where +omega = turn right).
+   * Throttles at ~12.5 Hz (80ms) and maintains heartbeat for the <500ms backend watchdog.
+   * Zero velocity bypasses throttle and stops immediately!
+   */
+  setDriveVector(vx: number, omega: number): void {
+    const isZero = Math.abs(vx) < 0.02 && Math.abs(omega) < 0.02;
+    if (isZero) {
+      this.sendImmediateStop();
+      return;
+    }
+
+    this.activeVx = vx;
+    this.activeOmega = omega;
+
+    const now = performance.now();
+    if (now - this.lastDriveSentAt >= 80) {
+      this.emitDriveNow();
+    }
+
+    if (this.driveInterval === null && typeof window !== 'undefined') {
+      this.driveInterval = window.setInterval(() => {
+        if (Math.abs(this.activeVx) < 0.02 && Math.abs(this.activeOmega) < 0.02) {
+          this.stopDriveLoop(true);
+          return;
+        }
+        this.emitDriveNow();
+      }, 140);
+    }
+  }
+
+  private emitDriveNow(): void {
+    if (!this.socket || !this.connected) return;
+    this.lastDriveSentAt = performance.now();
+    this.socket.emit('drive', { vx: this.activeVx, omega: this.activeOmega });
+  }
+
+  private stopDriveLoop(emitStop: boolean): void {
+    this.activeVx = 0;
+    this.activeOmega = 0;
+    if (this.driveInterval !== null) {
+      clearInterval(this.driveInterval);
+      this.driveInterval = null;
+    }
+    if (emitStop && this.socket) {
+      this.socket.emit('stop');
+    }
+  }
+
+  sendImmediateStop(): void {
+    this.stopDriveLoop(true);
+  }
+
+  triggerEStop(reason = 'לחיצת מפעיל על עצירת חירום (E-Stop)'): void {
+    this.stopDriveLoop(false);
+    triggerHaptic('estop');
+    this.socket?.emit('estop', { reason });
+  }
+
+  clearEStop(): void {
+    this.socket?.emit('estop_clear');
+  }
+
+  setSpeedMode(mode: SpeedMode): void {
+    this.socket?.emit('speed_mode', { mode });
+  }
+
+  nudgeGimbal(dpan: number, dtilt: number): void {
+    const now = performance.now();
+    if (now - this.lastGimbalSentAt < 65) return;
+    this.lastGimbalSentAt = now;
+    this.socket?.emit('gimbal', { dpan, dtilt });
+  }
+
+  setGimbalAngles(pan: number, tilt: number): void {
+    const now = performance.now();
+    if (now - this.lastGimbalSentAt < 65) return;
+    this.lastGimbalSentAt = now;
+    this.socket?.emit('gimbal', { pan, tilt });
+  }
+
+  centerGimbal(): void {
+    this.socket?.emit('gimbal', { action: 'center' });
+  }
+
+  setLights(payload: { base_on?: boolean; base_pwm?: number; head_light?: HeadLightMode }): void {
+    this.socket?.emit('lights', payload);
+  }
+
+  setCameraSettings(payload: {
+    zoom?: 1 | 2 | 4;
+    cv_mode?: CvMode;
+    detection_reaction?: DetectionReaction;
+    motion_lock?: boolean;
+    head_light?: HeadLightMode;
+  }): void {
+    this.socket?.emit('camera_settings', payload);
+  }
+}
+
+export const wsClient = new RobotWsClient();

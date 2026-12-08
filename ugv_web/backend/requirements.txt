@@ -1,0 +1,9 @@
+# Core dependencies (all pre-installed in ~/ugv_rpi/ugv-env on the Raspberry Pi)
+Flask>=2.2.2
+Flask-SocketIO>=5.3.6
+python-socketio>=5.11.0
+simple-websocket>=1.0.0
+PyYAML>=6.0
+psutil>=5.9.0
+pyserial>=3.5
+Pillow>=9.4.0
