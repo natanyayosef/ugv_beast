@@ -3,8 +3,10 @@ Multi-camera manager for UGV Beast Unified Web Interface:
 - Top Camera ('top'): Integrates ugv_rpi/cv_ctrl.py (CSI Picamera2 or primary USB camera)
   supporting all 9 CV modes, detection reactions, motion lock, head light, zoom (1x/2x/4x),
   instant photo capture, and MP4 video recording.
-- Bottom Camera ('bottom'): Auto-discovers secondary USB UVC or Pi 5 dual-CSI camera,
-  streaming on-demand only while viewed (saving Raspberry Pi CPU & Wi-Fi bandwidth per UX §6.2).
+- Bottom Camera ('bottom'): Luxonis OAK-D Lite (via depthai) first, then Pi 5 dual-CSI or a secondary
+  USB UVC camera, streaming on-demand only while viewed (saving Raspberry Pi CPU & Wi-Fi bandwidth per UX §6.2).
+  The OAK is booted only while viewed and released after UGV_OAK_IDLE_SEC so ROS2 can use it otherwise.
+  Override discovery with UGV_BOTTOM_CAM=oak | csi:1 | /dev/videoX.
 - Thermal Camera ('thermal'): Future-ready unconnected slot (per current hardware scope).
 """
 import datetime
@@ -17,6 +19,15 @@ from pathlib import Path
 from typing import Any, Dict, Generator, Optional
 
 from config import PHOTOS_DIR, RPI_ROOT, VIDEOS_DIR, config_manager
+from services.oak_camera import (
+    DEPTHAI_IMPORT_ERROR,
+    SETUP_HINT,
+    OakRgbCamera,
+    depthai_available,
+    oak_usb_present,
+)
+
+OAK_IDLE_RELEASE_SEC = float(os.environ.get("UGV_OAK_IDLE_SEC", "10"))
 
 try:
     import cv2
@@ -122,6 +133,8 @@ class CameraManager:
         # Bottom camera hardware state
         self._bottom_cap: Any = None
         self._bottom_picam2: Any = None
+        self._bottom_oak: Optional[OakRgbCamera] = None
+        self._bottom_last_viewed: float = 0.0
         self.bottom_connected: bool = False
         self.bottom_source: Optional[str] = None
         self.bottom_error: Optional[str] = None
@@ -203,7 +216,31 @@ class CameraManager:
                 self.bottom_error = None
                 return
 
-            env_bottom = os.environ.get("UGV_BOTTOM_CAM")
+            env_bottom = (os.environ.get("UGV_BOTTOM_CAM") or "").strip() or None
+            oak_error: Optional[str] = None
+
+            # 0. Luxonis OAK-D Lite (USB 03e7, no /dev/video node: only reachable via depthai).
+            #    Only detected here; it is booted lazily by the producer loop while someone is viewing.
+            if not env_bottom or env_bottom.lower() == "oak":
+                if oak_usb_present():
+                    if depthai_available():
+                        cfg = config_manager.data.get("video", {})
+                        w = int(cfg.get("default_res_w", 640))
+                        h = int(round(w * 9 / 16 / 2) * 2)  # keep the OAK's full 16:9 field of view
+                        self._bottom_oak = OakRgbCamera(width=w, height=h, fps=15.0)
+                        self.bottom_connected = True
+                        self.bottom_source = "oak:usb"
+                        self.bottom_error = None
+                        return
+                    oak_error = f"זוהתה מצלמת OAK ב-USB אך ספריית depthai אינה מותקנת ({DEPTHAI_IMPORT_ERROR}). {SETUP_HINT}"
+                elif env_bottom:
+                    oak_error = "UGV_BOTTOM_CAM=oak הוגדר אך לא נמצאה מצלמת OAK ב-USB. בדוק חיבור כבל/Hub."
+                if env_bottom:
+                    self.bottom_connected = False
+                    self.bottom_source = None
+                    self.bottom_error = oak_error
+                    return
+
             # 1. Check dual-CSI on Raspberry Pi 5 if top is CSI 0
             if (not env_bottom or env_bottom == "csi:1") and self.top_source.startswith("csi:"):
                 try:
@@ -227,7 +264,12 @@ class CameraManager:
             # 2. Check USB V4L2 video capture devices
             if cv2 is not None:
                 exclude_idx = 0 if "video0" in self.top_source or self.top_source == "opencv:0" else None
-                candidates = [env_bottom] if env_bottom else _list_linux_usb_video_devices(exclude_index=exclude_idx)
+                if env_bottom and env_bottom.startswith("/dev/"):
+                    candidates = [env_bottom]
+                elif env_bottom:
+                    candidates = []  # "csi:1" was handled above; don't hand it to OpenCV as a device path
+                else:
+                    candidates = _list_linux_usb_video_devices(exclude_index=exclude_idx)
                 for dev in candidates:
                     if not dev:
                         continue
@@ -247,9 +289,12 @@ class CameraManager:
 
             self.bottom_connected = False
             self.bottom_source = None
-            self.bottom_error = "המצלמה התחתונה לא מזוהה כרגע. בדוק חיבור USB/CSI פיזי."
+            self.bottom_error = oak_error or "המצלמה התחתונה לא מזוהה כרגע. בדוק חיבור USB/CSI פיזי."
 
     def _release_bottom_locked(self) -> None:
+        if self._bottom_oak is not None:
+            self._bottom_oak.close()
+            self._bottom_oak = None
         if self._bottom_cap is not None:
             try:
                 self._bottom_cap.release()
@@ -393,14 +438,19 @@ class CameraManager:
         while True:
             if self._bottom_viewers <= 0 or not self.bottom_connected:
                 self.bottom_fps = 0.0
+                self._release_idle_oak()
                 time.sleep(0.2)
                 continue
+            self._bottom_last_viewed = time.time()
 
             jpeg_bytes: Optional[bytes] = None
+            oak = self._bottom_oak
             try:
                 if self.simulation_mode:
                     jpeg_bytes = self._build_simulation_jpeg("bottom", low_quality=False)
                     time.sleep(0.066)  # ~15 FPS
+                elif oak is not None and cv2 is not None:
+                    jpeg_bytes = self._read_oak_jpeg(oak)
                 elif self._bottom_picam2 is not None and cv2 is not None:
                     frame = self._bottom_picam2.capture_array()
                     frame = self._crop_digital_zoom(frame)
@@ -419,7 +469,8 @@ class CameraManager:
                         self.bottom_error = "אבד קשר עם המצלמה התחתונה."
                         time.sleep(0.5)
             except Exception as exc:
-                self.bottom_error = str(exc)
+                if oak is None or oak is self._bottom_oak:  # ignore errors from a camera replaced by reconnect
+                    self.bottom_error = str(exc)
                 time.sleep(0.3)
 
             if jpeg_bytes:
@@ -432,6 +483,42 @@ class CameraManager:
                 with self._bottom_frame_cond:
                     self._bottom_latest_jpeg = jpeg_bytes
                     self._bottom_frame_cond.notify_all()
+
+    def _read_oak_jpeg(self, oak: OakRgbCamera) -> Optional[bytes]:
+        """Boots the OAK on first view, then returns one JPEG. Marks the camera disconnected on failure."""
+        if not oak.is_open:
+            self.bottom_source = "oak:booting"
+            try:
+                oak.open()  # takes a few seconds (firmware upload over USB)
+            except RuntimeError as exc:
+                if oak is self._bottom_oak:
+                    self.bottom_connected = False
+                    self.bottom_source = "oak:usb"
+                    self.bottom_error = str(exc)
+                return None
+            if oak is not self._bottom_oak:  # reconnect replaced it while booting
+                oak.close()
+                return None
+            self.bottom_source = f"oak:{oak.device_id}" if oak.device_id else "oak:usb"
+
+        frame = oak.read(timeout=3.0)
+        if frame is None:
+            if oak is self._bottom_oak:
+                oak.close()
+                self.bottom_connected = False
+                self.bottom_error = "אבד קשר עם מצלמת ה-OAK (לא התקבלו פריימים). בדוק כבל/Hub ולחץ 'חבר מחדש'."
+            return None
+        frame = self._crop_digital_zoom(frame)
+        ret, enc = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+        return enc.tobytes() if ret else None
+
+    def _release_idle_oak(self) -> None:
+        """Frees the OAK for ROS2 once nobody has watched the bottom camera for OAK_IDLE_RELEASE_SEC."""
+        oak = self._bottom_oak
+        if oak is not None and oak.is_open and time.time() - self._bottom_last_viewed >= OAK_IDLE_RELEASE_SEC:
+            oak.close()
+            if oak is self._bottom_oak and self.bottom_connected:
+                self.bottom_source = "oak:usb"
 
     # --- MJPEG Stream Generators ---
     def stream_camera(self, cam_id: str, low_quality: bool = False) -> Generator[bytes, None, None]:
