@@ -686,6 +686,46 @@ h1, h2, h3, h4, p {
   inset-inline-end: var(--ref-space-3);
 }
 
+.camera-restart-btn {
+  position: absolute;
+  z-index: 5;
+  inset-block-end: var(--ref-space-3);
+  inset-inline-end: var(--ref-space-3);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-block-size: 36px;
+  padding: var(--ref-space-1) var(--ref-space-3);
+  border-radius: var(--ref-radius-pill);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: var(--sys-glass-hud-bg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #EEF2F7;
+  font: inherit;
+  font-size: var(--ref-type-caption);
+  font-weight: 600;
+  cursor: pointer;
+  opacity: 0.78;
+  transition: opacity 0.15s ease;
+}
+.camera-restart-btn:hover,
+.camera-restart-btn:focus-visible {
+  opacity: 1;
+}
+.camera-restart-btn:disabled {
+  cursor: progress;
+  opacity: 1;
+}
+.camera-restart-btn__icon--spin {
+  animation: camera-restart-spin 0.9s linear infinite;
+}
+@keyframes camera-restart-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .camera-actions-bar {
   display: flex;
   align-items: center;

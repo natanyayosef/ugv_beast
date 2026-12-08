@@ -44,6 +44,8 @@ def reconnect_camera(cam_id: str):
         return jsonify(res), (200 if res["ok"] else 503)
     except ValueError as exc:
         return jsonify({"ok": False, "message": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 409
 
 
 @cameras_bp.post("/capture")

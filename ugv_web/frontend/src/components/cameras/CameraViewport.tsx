@@ -190,6 +190,25 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
         </div>
       )}
 
+      {/* Bottom-End (Left in RTL): always-available camera restart, for a frozen or stuck stream */}
+      {showHud && !compact && isAvailable && (
+        <button
+          type="button"
+          className="camera-restart-btn"
+          title={`הפעל מחדש את ${cam.name}`}
+          aria-label={`הפעל מחדש את ${cam.name}`}
+          disabled={reconnecting}
+          onClick={handleReconnect}
+        >
+          <RefreshCw
+            size={15}
+            strokeWidth={1.75}
+            className={reconnecting ? 'camera-restart-btn__icon--spin' : undefined}
+          />
+          <span>{reconnecting ? 'מפעיל מחדש...' : 'הפעל מחדש'}</span>
+        </button>
+      )}
+
       {/* Top-End Scrim Pill (Left in RTL): Gimbal Pan/Tilt Readout */}
       {showHud && !compact && cameraId === 'top' && (
         <div className="hud-overlay-pill hud-overlay-pill--top-end">
