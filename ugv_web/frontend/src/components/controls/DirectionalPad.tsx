@@ -2,7 +2,7 @@
  * Accessible Directional Button Pad (WCAG 2.5.7 drag-free alternative for Driving & Gimbal).
  * Physical directions preserved (Right arrow = physical right turn / pan right).
  */
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Crosshair, Square } from 'lucide-react';
 
 interface DirectionalPadProps {
@@ -30,6 +30,11 @@ export const DirectionalPad: React.FC<DirectionalPadProps> = ({
     }
   };
 
+  // Never leave a gimbal nudge repeating after unmount
+  useEffect(() => () => {
+    if (holdTimer.current !== null) clearInterval(holdTimer.current);
+  }, []);
+
   const startHold = (x: number, y: number) => {
     if (disabled) return;
     onVector(x, y);
@@ -50,6 +55,9 @@ export const DirectionalPad: React.FC<DirectionalPadProps> = ({
     },
     onPointerUp: clearHold,
     onPointerCancel: clearHold,
+    onLostPointerCapture: clearHold, // mobile: finger slid off / OS gesture took over
+    onContextMenu: (e: React.MouseEvent) => e.preventDefault(), // long-press menu would swallow pointerup
+    style: { touchAction: 'none' as const },
   });
 
   return (

@@ -10,7 +10,7 @@
 import React, { useState } from 'react';
 import { Camera, Lightbulb, Minimize2, OctagonAlert, RefreshCw, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { apiClient } from '../../services/apiClient';
-import { TOUCH_GIMBAL_STEP, TOUCH_GIMBAL_SPEED, wsClient } from '../../services/wsClient';
+import { TOUCH_GIMBAL_STEP, wsClient } from '../../services/wsClient';
 import { cameraStore, useCameraStore } from '../../stores/cameraStore';
 import { useTelemetryStore } from '../../stores/telemetryStore';
 import { uiStore, useUiStore } from '../../stores/uiStore';
@@ -18,6 +18,7 @@ import type { CameraId } from '../../types/robot';
 import { CameraViewport } from '../cameras/CameraViewport';
 import { DirectionalPad } from '../controls/DirectionalPad';
 import { VirtualJoystick } from '../controls/VirtualJoystick';
+import { useGimbalRateControl } from '../controls/useGimbalRateControl';
 import { SlamMapCanvas } from '../map/SlamMapCanvas';
 
 interface DriveHudOverlayProps {
@@ -30,6 +31,7 @@ export const DriveHudOverlay: React.FC<DriveHudOverlayProps> = ({ onExitHud }) =
   const { controlInputMode } = useUiStore();
   const [pipMode, setPipMode] = useState<'map' | 'bottom'>('map');
   const [restartingCam, setRestartingCam] = useState(false);
+  const gimbalStick = useGimbalRateControl();
 
   const driveDisabled = !wsConnected || estop.estop_active;
 
@@ -206,8 +208,8 @@ export const DriveHudOverlay: React.FC<DriveHudOverlayProps> = ({ onExitHud }) =
               variant="gimbal"
               hudMode
               disabled={!wsConnected}
-              onMove={(nx, ny) => wsClient.setGimbalAngles(nx * 95, ny * 55, TOUCH_GIMBAL_SPEED)}
-              onRelease={() => {}}
+              onMove={gimbalStick.onMove}
+              onRelease={gimbalStick.onRelease}
             />
           ) : (
             <DirectionalPad
