@@ -1,0 +1,32 @@
+{
+  "files.watcherExclude": {
+    "**/ugv-env/**": true,
+    "**/node_modules/**": true,
+    "**/.git/objects/**": true,
+    "**/build/**": true,
+    "**/install/**": true,
+    "**/log/**": true,
+    "**/__pycache__/**": true,
+    "**/templates/pictures/**": true,
+    "**/templates/videos/**": true
+  },
+  "search.exclude": {
+    "**/ugv-env": true,
+    "**/node_modules": true,
+    "**/build": true,
+    "**/install": true,
+    "**/log": true
+  },
+  "files.exclude": {
+    "**/__pycache__": true
+  },
+  "python.analysis.exclude": [
+    "**/ugv-env/**",
+    "**/node_modules/**",
+    "**/build/**",
+    "**/install/**"
+  ],
+  "python.analysis.indexing": false,
+  "git.autoRepositoryDetection": "openEditors",
+  "git.repositoryScanMaxDepth": 1
+}
