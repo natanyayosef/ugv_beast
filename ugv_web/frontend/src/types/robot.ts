@@ -93,6 +93,7 @@ export interface CameraInfo {
   fps: number;
   source: string | null;
   error: string | null;
+  auto_restarts?: number;
   stream_url: string | null;
   temps?: {
     min: number | null;

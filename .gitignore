@@ -30,3 +30,7 @@ ugv_rpi/templates/videos/video*
 *.save
 *~
 .claude/
+
+# Installed per machine (Windows vs Pi binaries differ) / runtime caches
+node_modules/
+ugv_web/backend/.cache/

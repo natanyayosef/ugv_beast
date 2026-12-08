@@ -12,6 +12,7 @@ BACKEND_DIR="${WEB_ROOT}/backend"
 
 export UGV_WEB_HOST="${UGV_WEB_HOST:-0.0.0.0}"
 export UGV_WEB_PORT="${UGV_WEB_PORT:-5000}"
+export PYTHONUNBUFFERED=1  # so print() reaches journalctl immediately
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 # 1. Stop legacy ugv_rpi/app.py if running so /dev/ttyAMA0, camera, and port 5000 are free

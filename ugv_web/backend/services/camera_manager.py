@@ -29,6 +29,12 @@ from services.oak_camera import (
 
 OAK_IDLE_RELEASE_SEC = float(os.environ.get("UGV_OAK_IDLE_SEC", "10"))
 
+# Watchdog: a camera that is being watched but has produced no frame for this long is restarted.
+TOP_STALL_SEC = float(os.environ.get("UGV_TOP_STALL_SEC", "4"))
+BOTTOM_STALL_SEC = float(os.environ.get("UGV_BOTTOM_STALL_SEC", "10"))  # OAK boot alone takes 2-4s
+AUTO_RESTART_MIN_INTERVAL_SEC = 15.0
+OAK_READ_RETRIES = 2  # silent OAK reopen attempts before the camera is reported disconnected
+
 try:
     import cv2
     import numpy as np
@@ -142,14 +148,34 @@ class CameraManager:
         self._bottom_latest_jpeg: Optional[bytes] = None
         self._bottom_viewers: int = 0
         self._bottom_frame_cond = threading.Condition()
+        self._bottom_oak_failures: int = 0
+
+        # Restart / watchdog state. Each producer thread carries a generation number; a restart bumps
+        # it and starts a fresh thread, so a thread stuck inside a blocking camera read is simply abandoned.
+        self._top_gen: int = 0
+        self._bottom_gen: int = 0
+        self._top_last_frame_ts: float = time.time()
+        self._bottom_last_frame_ts: float = time.time()
+        self._restart_locks = {"top": threading.Lock(), "bottom": threading.Lock()}
+        self._last_auto_restart = {"top": 0.0, "bottom": 0.0}
+        self.auto_restarts = {"top": 0, "bottom": 0}
 
         self.simulation_mode: bool = (os.environ.get("UGV_MOCK") == "1") or (not self.rpi.hardware_connected and os.name == "nt")
 
         self._init_top_camera()
         self._init_bottom_camera()
 
-        threading.Thread(target=self._top_producer_loop, daemon=True, name="ugv-cam-top").start()
-        threading.Thread(target=self._bottom_producer_loop, daemon=True, name="ugv-cam-bottom").start()
+        self._start_top_producer()
+        self._start_bottom_producer()
+        threading.Thread(target=self._watchdog_loop, daemon=True, name="ugv-cam-watchdog").start()
+
+    def _start_top_producer(self) -> None:
+        threading.Thread(target=self._top_producer_loop, args=(self._top_gen,), daemon=True,
+                         name=f"ugv-cam-top-{self._top_gen}").start()
+
+    def _start_bottom_producer(self) -> None:
+        threading.Thread(target=self._bottom_producer_loop, args=(self._bottom_gen,), daemon=True,
+                         name=f"ugv-cam-bottom-{self._bottom_gen}").start()
 
     def _init_top_camera(self) -> None:
         if self.simulation_mode:
@@ -317,15 +343,14 @@ class CameraManager:
                 "message": "המצלמה הטרמית שמורה לחיבור עתידי ואינה מחוברת בגרסה זו.",
             }
         if cam_id == "top":
-            with self._lock:
-                self._init_top_camera()
+            self.restart_camera("top", reason="manual")
             return {
                 "ok": self.top_connected,
                 "connected": self.top_connected,
                 "message": "המצלמה העליונה מחוברת." if self.top_connected else (self.top_error or "המצלמה העליונה לא זמינה."),
             }
         if cam_id == "bottom":
-            self._init_bottom_camera()
+            self.restart_camera("bottom", reason="manual")
             return {
                 "ok": self.bottom_connected,
                 "connected": self.bottom_connected,
@@ -374,36 +399,39 @@ class CameraManager:
         return cropped
 
     # --- Producer Loops (pause automatically when 0 viewers to save Pi CPU!) ---
-    def _top_producer_loop(self) -> None:
+    def _top_should_run(self) -> bool:
+        return self._top_viewers > 0 or self.is_recording or self.cv_mode != "none"
+
+    def _top_producer_loop(self, gen: int) -> None:
         fps_counter = 0
         fps_ts = time.time()
-        while True:
-            should_run = (
-                self._top_viewers > 0
-                or self.is_recording
-                or self.cv_mode != "none"
-            )
-            if not should_run or not self.top_connected:
+        while gen == self._top_gen:
+            if not self._top_should_run() or not self.top_connected:
                 self.top_fps = 0.0
+                self._top_last_frame_ts = time.time()  # idle time is not a stall
                 time.sleep(0.15)
                 continue
 
             jpeg_bytes: Optional[bytes] = None
             low_jpeg_bytes: Optional[bytes] = None
+            cvf = self._cvf  # a restart may swap self._cvf at any moment
 
             try:
                 if self.simulation_mode:
                     jpeg_bytes = self._build_simulation_jpeg("top", low_quality=False)
                     low_jpeg_bytes = self._build_simulation_jpeg("top", low_quality=True)
                     time.sleep(0.05)  # ~20 FPS in simulation
-                elif self._cvf is not None and hasattr(self._cvf, "frame_process"):
-                    jpeg_bytes = self._cvf.frame_process()
-                    self.top_fps = float(getattr(self._cvf, "video_fps", self.top_fps) or self.top_fps)
-                    if getattr(self._cvf, "pan_angle", None) is not None and self.cv_mode != "none":
-                        self.rpi.pan_angle = round(float(self._cvf.pan_angle), 1)
-                        self.rpi.tilt_angle = round(float(self._cvf.tilt_angle), 1)
-                elif self._cvf is not None and cv2 is not None and hasattr(self._cvf, "read"):
-                    ok, frame = self._cvf.read()
+                elif cvf is None:
+                    time.sleep(0.1)
+                elif hasattr(cvf, "frame_process"):
+                    jpeg_bytes = cvf.frame_process()
+                    if gen != self._top_gen:
+                        break
+                    if getattr(cvf, "pan_angle", None) is not None and self.cv_mode != "none":
+                        self.rpi.pan_angle = round(float(cvf.pan_angle), 1)
+                        self.rpi.tilt_angle = round(float(cvf.tilt_angle), 1)
+                elif cv2 is not None and hasattr(cvf, "read"):
+                    ok, frame = cvf.read()
                     if ok and frame is not None:
                         frame = self._crop_digital_zoom(frame)
                         ret, enc = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
@@ -416,12 +444,14 @@ class CameraManager:
                     else:
                         time.sleep(0.1)
             except Exception as exc:
-                self.top_error = str(exc)
+                if gen == self._top_gen:
+                    self.top_error = str(exc)
                 time.sleep(0.25)
 
-            if jpeg_bytes:
+            if jpeg_bytes and gen == self._top_gen:
                 fps_counter += 1
                 now = time.time()
+                self._top_last_frame_ts = now
                 if now - fps_ts >= 1.5:
                     self.top_fps = round(fps_counter / (now - fps_ts), 1)
                     fps_counter = 0
@@ -432,12 +462,13 @@ class CameraManager:
                     self._top_latest_low_jpeg = low_jpeg_bytes or jpeg_bytes
                     self._top_frame_cond.notify_all()
 
-    def _bottom_producer_loop(self) -> None:
+    def _bottom_producer_loop(self, gen: int) -> None:
         fps_counter = 0
         fps_ts = time.time()
-        while True:
+        while gen == self._bottom_gen:
             if self._bottom_viewers <= 0 or not self.bottom_connected:
                 self.bottom_fps = 0.0
+                self._bottom_last_frame_ts = time.time()  # idle time is not a stall
                 self._release_idle_oak()
                 time.sleep(0.2)
                 continue
@@ -473,9 +504,10 @@ class CameraManager:
                     self.bottom_error = str(exc)
                 time.sleep(0.3)
 
-            if jpeg_bytes:
+            if jpeg_bytes and gen == self._bottom_gen:
                 fps_counter += 1
                 now = time.time()
+                self._bottom_last_frame_ts = now
                 if now - fps_ts >= 1.5:
                     self.bottom_fps = round(fps_counter / (now - fps_ts), 1)
                     fps_counter = 0
@@ -504,10 +536,16 @@ class CameraManager:
         frame = oak.read(timeout=3.0)
         if frame is None:
             if oak is self._bottom_oak:
-                oak.close()
-                self.bottom_connected = False
-                self.bottom_error = "אבד קשר עם מצלמת ה-OAK (לא התקבלו פריימים). בדוק כבל/Hub ולחץ 'חבר מחדש'."
+                oak.close()  # the next loop iteration boots it again
+                self._bottom_oak_failures += 1
+                if self._bottom_oak_failures > OAK_READ_RETRIES:
+                    self._bottom_oak_failures = 0
+                    self.bottom_connected = False
+                    self.bottom_error = "אבד קשר עם מצלמת ה-OAK (לא התקבלו פריימים). בדוק כבל/Hub ולחץ 'חבר מחדש'."
+                else:
+                    print(f"[UGV Web] OAK stalled, reopening (attempt {self._bottom_oak_failures}/{OAK_READ_RETRIES})")
             return None
+        self._bottom_oak_failures = 0
         frame = self._crop_digital_zoom(frame)
         ret, enc = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
         return enc.tobytes() if ret else None
@@ -519,6 +557,129 @@ class CameraManager:
             oak.close()
             if oak is self._bottom_oak and self.bottom_connected:
                 self.bottom_source = "oak:usb"
+
+    # --- Restart & watchdog ---
+    def restart_camera(self, cam_id: str, reason: str = "manual") -> None:
+        """Fully restarts one camera: abandons its producer thread, frees the device, reopens it."""
+        lock = self._restart_locks[cam_id]
+        if not lock.acquire(timeout=20.0):
+            raise RuntimeError("הפעלה מחדש של המצלמה כבר מתבצעת. נסה שוב בעוד רגע.")
+        try:
+            print(f"[UGV Web] Restarting {cam_id} camera ({reason})")
+            if cam_id == "top":
+                self._restart_top()
+            elif cam_id == "bottom":
+                self._restart_bottom()
+            else:
+                raise ValueError(f"מזהה מצלמה לא מוכר: {cam_id}")
+        finally:
+            lock.release()
+
+    def _restart_top(self) -> None:
+        with self._lock:
+            self._top_gen += 1
+            old = self._cvf
+            self._cvf = None
+            was_recording = self.is_recording
+            if was_recording:
+                self.is_recording = False
+                self.recording_started_at = None
+        self._close_top_source(old, stop_recording=was_recording)
+        with self._lock:
+            self._init_top_camera()
+            if self._cvf is not None:
+                self._apply_top_settings_locked()
+            self._top_last_frame_ts = time.time()
+            self._start_top_producer()
+
+    def _restart_bottom(self) -> None:
+        with self._lock:
+            self._bottom_gen += 1
+            self._bottom_oak_failures = 0
+        self._init_bottom_camera()  # releases the old device itself
+        with self._lock:
+            self._bottom_last_frame_ts = time.time()
+            self._start_bottom_producer()
+
+    @staticmethod
+    def _close_top_source(old: Any, stop_recording: bool = False) -> None:
+        """Frees the old top camera. Runs in a helper thread so a wedged driver cannot hang the restart."""
+        if old is None:
+            return
+
+        def _close() -> None:
+            if stop_recording and hasattr(old, "video_record"):
+                try:
+                    old.video_record(False)
+                except Exception:
+                    pass
+            picam = getattr(old, "picam2", None)
+            if picam is not None:
+                for fn in ("stop", "close"):
+                    try:
+                        getattr(picam, fn)()
+                    except Exception:
+                        pass
+            for cap in (getattr(old, "camera", None), old if hasattr(old, "release") else None):
+                if cap is not None and hasattr(cap, "release"):
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+
+        t = threading.Thread(target=_close, daemon=True, name="ugv-cam-top-close")
+        t.start()
+        t.join(timeout=5.0)
+        if t.is_alive():
+            print("[UGV Web] Warning: old top camera did not close within 5s; reopening anyway")
+        time.sleep(0.5)  # let libcamera / V4L2 settle before reopening
+
+    def _apply_top_settings_locked(self) -> None:
+        """Re-applies the UI's camera settings to a freshly created cv_ctrl instance."""
+        cvf = self._cvf
+        if cvf is None or not hasattr(cvf, "set_cv_mode"):
+            return
+        code_map = config_manager.data.get("code", {})
+        try:
+            cvf.set_cv_mode(code_map.get(CV_MODE_TO_CONFIG_KEY[self.cv_mode], 10301))
+            cvf.set_detection_reaction(code_map.get(REACTION_TO_CONFIG_KEY[self.detection_reaction], 10401))
+            cvf.set_movtion_lock(self.motion_lock)
+            cvf.head_light_ctrl(HEAD_LIGHT_TO_INT[self.head_light])
+            if self.zoom != 1:
+                cvf.scale_ctrl(self.zoom)
+        except Exception as exc:
+            print(f"[UGV Web] Could not re-apply top camera settings: {exc}")
+
+    def _watchdog_loop(self) -> None:
+        """Restarts a camera that is being watched but has stopped producing frames."""
+        while True:
+            time.sleep(1.0)
+            if self.simulation_mode:
+                continue
+            now = time.time()
+            checks = (
+                ("top", self.top_connected and self._top_should_run(), self._top_last_frame_ts, TOP_STALL_SEC),
+                ("bottom", self.bottom_connected and self._bottom_viewers > 0, self._bottom_last_frame_ts, BOTTOM_STALL_SEC),
+            )
+            for cam_id, active, last_ts, stall_sec in checks:
+                if not active or now - last_ts < stall_sec:
+                    continue
+                if now - self._last_auto_restart[cam_id] < AUTO_RESTART_MIN_INTERVAL_SEC:
+                    continue
+                if self._restart_locks[cam_id].locked():
+                    continue
+                self._last_auto_restart[cam_id] = now
+                self.auto_restarts[cam_id] += 1
+                print(f"[UGV Web] {cam_id} camera stalled for {now - last_ts:.1f}s")
+                threading.Thread(
+                    target=self._safe_restart, args=(cam_id,), daemon=True, name=f"ugv-cam-{cam_id}-autorestart"
+                ).start()
+
+    def _safe_restart(self, cam_id: str) -> None:
+        try:
+            self.restart_camera(cam_id, reason="watchdog: no frames")
+        except Exception as exc:
+            print(f"[UGV Web] Auto-restart of {cam_id} camera failed: {exc}")
 
     # --- MJPEG Stream Generators ---
     def stream_camera(self, cam_id: str, low_quality: bool = False) -> Generator[bytes, None, None]:
@@ -698,6 +859,7 @@ class CameraManager:
                     "fps": self.top_fps,
                     "source": self.top_source,
                     "error": self.top_error,
+                    "auto_restarts": self.auto_restarts["top"],
                     "stream_url": "/api/cameras/top/stream",
                 },
                 "bottom": {
@@ -708,6 +870,7 @@ class CameraManager:
                     "fps": self.bottom_fps,
                     "source": self.bottom_source,
                     "error": None if self.bottom_connected else (self.bottom_error or "לא מחוברת כרגע"),
+                    "auto_restarts": self.auto_restarts["bottom"],
                     "stream_url": "/api/cameras/bottom/stream",
                 },
                 "thermal": {
