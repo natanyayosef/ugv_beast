@@ -135,6 +135,7 @@
   --map-grid:     rgba(148, 163, 184, 0.12);
   --map-occupied: #E2E8F0;
   --map-lidar:    #22D3EE;
+  --map-furniture: #687892;
 }
 
 [data-theme="light"] {
@@ -177,6 +178,7 @@
   --map-grid:     rgba(15, 23, 42, 0.10);
   --map-occupied: #0F172A;
   --map-lidar:    #0284C7;
+  --map-furniture: #94A3B8;
 }
 
 /* Accessibility overrides: Reduced Transparency & High Contrast (AUI-03) */

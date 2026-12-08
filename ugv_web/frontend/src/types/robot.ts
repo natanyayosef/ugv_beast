@@ -151,6 +151,23 @@ export interface AutonomyStatus {
   waypoints?: Array<[number, number]>;
   topics?: Record<string, number | null>;
   errors?: string[];
+  /** 3D scene served to the browser renderer (scene3d on the robot) */
+  scene?: SceneStatus | null;
+  layers_version?: string | null;
+  /** Nav2 global plan, map frame (thinned) */
+  plan_xy?: Array<[number, number]>;
+  refine?: { state: 'idle' | 'running' | 'done' | 'failed'; progress: number; map_id: string | null; report: unknown } | null;
+  wall_height?: number | null;
+}
+export interface SceneStatus {
+  source: 'live' | 'saved';
+  epoch: number;
+  version: number;
+  triangles: number;
+  blocks: number;
+  frames: number;
+  keyframes: number;
+  gate: Record<string, number | null>;
 }
 
 export interface SavedMap {
@@ -160,6 +177,8 @@ export interface SavedMap {
   voxels?: number;
   waypoints?: number;
   area_m2?: number | null;
+  has_scene?: boolean;
+  scene_refined?: boolean;
 }
 
 export interface NavState {

@@ -25,8 +25,18 @@ export interface AutonomyStoreState {
   tool: MapTool;
   /** Waypoints being edited (meters, map frame) */
   draftWaypoints: Array<{ x: number; y: number }>;
-  /** Full 3D model view parameters (rendered on the robot on request) */
-  full3d: { view: 'iso' | 'top'; az: number; removeCeiling: boolean; mapId: string | null; nonce: number };
+  /** Full 3D model view parameters (rendered in the browser) */
+  full3d: {
+    view: 'iso' | 'top';
+    az: number;
+    /** cut walls / objects at CUT_HEIGHT for a look into the rooms */
+    removeCeiling: boolean;
+    mapId: string | null;
+    nonce: number;
+    colorMode: 'rgb' | 'height' | 'clay';
+  };
+  /** 2D map keeps the robot centred */
+  follow: boolean;
   pipCamera: 'bottom' | 'top';
   busy: boolean;
 }
@@ -58,7 +68,8 @@ let state: AutonomyStoreState = {
   stageView: 'map2d',
   tool: 'goal',
   draftWaypoints: [],
-  full3d: { view: 'iso', az: 0, removeCeiling: true, mapId: null, nonce: 0 },
+  full3d: { view: 'iso', az: 0, removeCeiling: true, mapId: null, nonce: 0, colorMode: 'rgb' },
+  follow: false,
   pipCamera: 'bottom',
   busy: false,
 };
@@ -90,7 +101,9 @@ export const autonomyStore = {
   },
   setZoom: (zoom: number) => set({ mapZoom: Math.max(0.5, Math.min(6.0, Number(zoom.toFixed(2)))) }),
   setPan: (panX: number, panY: number) => set({ panX, panY }),
-  centerOnRobot: () => set({ panX: 0, panY: 0, mapZoom: 1 }),
+  /** Fit the whole map into the view */
+  centerOnRobot: () => set({ panX: 0, panY: 0, mapZoom: 1, follow: false }),
+  setFollow: (follow: boolean) => set(follow ? { follow, mapZoom: Math.max(state.mapZoom, 2) } : { follow }),
   toggleLayer: (layer: 'grid' | 'lidar' | 'path') =>
     set({ layers: { ...state.layers, [layer]: !state.layers[layer] } }),
   setSelectedMapMode: (selectedMapMode: 'new_slam' | 'saved_map') => set({ selectedMapMode }),

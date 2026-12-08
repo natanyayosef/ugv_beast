@@ -7,10 +7,12 @@ HTTP API on 127.0.0.1:5812 that only the web backend (same host, network_mode: h
 Only rendered images and small JSON leave this process - never point clouds.
 
 What it does
-  * 3D model: OAK-D Lite aligned depth + RGB (from depthai_ros_driver) -> colored voxel map in the
+  * 3D model (scene3d.py): gated OAK-D depth + RGB -> TSDF objects + floor texture; walls come from the
+    vectorized 2D map (map2d.py). The browser renders it (three.js) from /scene/*. Poses: the
     `map` frame (slam_toolbox / AMCL provide map->odom, EKF provides odom->base_footprint).
-  * Rendering: live chase view, full-map top / isometric views, 2D occupancy map with robot/path.
-  * Maps: save (PGM+YAML for Nav2, voxels.npz for 3D, meta.json, previews), list, load, delete.
+  * Rendering fallbacks: JPEG chase / overview views and a PNG 2D map for thumbnails and old clients.
+  * Maps: save (PGM+YAML for Nav2, vector layers, 3D scene blocks + floor texture, meta.json, previews),
+    list, load, delete. A saved session is re-fused in the background with poses re-aligned to the final map.
   * Modes: mapping (slam_toolbox) <-> localization in a saved map (map_server + AMCL).
   * Navigation: Nav2 NavigateToPose / FollowWaypoints, looping patrol, cancel (E-Stop from the web UI).
   * Obstacles: publishes /oak/obstacle_points (sparse depth cloud) for the Nav2 costmaps.
@@ -21,6 +23,7 @@ which still applies the E-Stop, manual-override and dead-man gates.
 """
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import os
@@ -32,6 +35,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -41,7 +45,9 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import render as R  # noqa: E402
-from voxel_map import VoxelMap, depth_to_points, quat_to_matrix, transform_points  # noqa: E402
+import map2d  # noqa: E402
+import scene3d  # noqa: E402
+from voxel_map import depth_to_points, quat_to_matrix, transform_points  # noqa: E402
 from explore import find_frontiers  # noqa: E402
 
 import rclpy  # noqa: E402
@@ -77,9 +83,16 @@ SLAM_PARAMS = os.environ.get("UGV_SLAM_PARAMS", "/tmp/slam_toolbox_optimized.yam
 NAV2_PARAMS = os.environ.get("UGV_NAV2_PARAMS", str(HERE / "nav2_params.yaml"))
 OAK_LAUNCH = os.environ.get("UGV_OAK_LAUNCH", str(HERE / "oak_ros.launch.py"))
 AUTOSTART_OAK = os.environ.get("UGV_AUTOSTART_OAK", "1") == "1"
-VOXEL_SIZE = float(os.environ.get("UGV_VOXEL_SIZE", "0.04"))
-DEPTH_MAX_M = float(os.environ.get("UGV_DEPTH_MAX", "4.0"))
-INTEGRATE_PERIOD = float(os.environ.get("UGV_INTEGRATE_PERIOD", "0.7"))
+VOXEL_SIZE = float(os.environ.get("UGV_VOXEL_SIZE", "0.05"))
+# Depth used for the 3D model. Stereo error grows with range^2: ~1 cm at 1 m, 2-3 cm at 2 m, 10+ cm at 4 m
+DEPTH_MAX_M = float(os.environ.get("UGV_DEPTH_MAX", "2.5"))
+INTEGRATE_PERIOD = float(os.environ.get("UGV_INTEGRATE_PERIOD", "0.6"))
+MAX_SPIN = float(os.environ.get("UGV_MAX_SPIN", "0.5"))            # rad/s; faster turns smear the model
+MAX_LIDAR_RESIDUAL = float(os.environ.get("UGV_MAX_LIDAR_RESIDUAL", "0.07"))  # m, frame gate
+RGB_SYNC_SEC = 0.05                                                   # max RGB/depth stamp difference
+TF_SETTLE_SEC = 0.12                                                  # integrate frames this old (TF ready)
+WALL_HEIGHT = float(os.environ.get("UGV_WALL_HEIGHT", "2.4"))
+SESSION_DIR = MAPS_DIR / ".session"
 ROS_SOURCE = "source /opt/ros/humble/setup.bash && source /root/ugv_ws/install/setup.bash"
 
 RGB_TOPIC = "/oak/rgb/image_raw"
@@ -100,6 +113,10 @@ def log(msg: str) -> None:
 def safe_name(name: str) -> str:
     name = re.sub(r"[^\w\-]+", "_", (name or "").strip(), flags=re.UNICODE).strip("_")
     return name[:60]
+
+
+def _stamp_sec(stamp) -> float:
+    return float(stamp.sec) + float(stamp.nanosec) * 1e-9
 
 
 def yaw_from_quat(q) -> float:
@@ -232,14 +249,37 @@ class AutonomyNode(Node):
         # state
         self.mode = "mapping" if ProcessManager.any_running("slam_toolbox") else "idle"
         self.active_map: Optional[str] = None
-        self.voxels = VoxelMap(VOXEL_SIZE)
-        self.live_points: Optional[Tuple[np.ndarray, np.ndarray]] = None  # current frame (localization)
+        # 3D model (scene3d): TSDF objects + floor texture; walls come from the 2D map layers
+        self.scene = scene3d.Scene(VOXEL_SIZE)
+        self.keyframes = scene3d.KeyframeStore(SESSION_DIR / "keyframes")
+        self.keyframes.clear()
+        self._mesh_guard = threading.Lock()
+        self.session_gen = 0                                 # bumped on a new model (stops a running refine)
+        self._live_pts_cache: Tuple[Any, Any, Any] = (None, None, None)
+        self._raster_cache: Tuple[int, bytes] = (-1, b"")
+        self._floor_cache: Tuple[Any, bytes, Any] = (None, b"", None)
+        self.gate = {"accepted": 0, "rejected_residual": 0, "rejected_spin": 0, "no_tf": 0, "no_rgb_sync": 0,
+                     "last_residual": None}
+        # 2D display layers (map2d), rebuilt when /map changes (throttled)
+        self.map_version = 0
+        self._layers: Optional[map2d.MapLayers] = None
+        self._layers_key: Tuple[int, float] = (-1, 0.0)
+        self.layers_version = 0
+        self._layers_lock = threading.Lock()
+        self._png_cache: Dict[str, Tuple[Any, bytes]] = {}
+        self._saved_cache: Dict[str, Dict[str, Any]] = {}
+        self.refine: Dict[str, Any] = {"state": "idle", "progress": 0.0, "map_id": None, "report": None}
+        self._maps_cache: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
         self.grid: Optional[Tuple[np.ndarray, R.GridInfo]] = None
         self.scan_base_xy = np.zeros((0, 2), np.float32)   # robot frame, for the radar
         self.scan_map_xy = np.zeros((0, 2), np.float32)    # map frame, for overlays
+        self.scan_buf: deque = deque(maxlen=20)             # (stamp sec, robot-frame xy) for keyframes
         self.plan_xy = np.zeros((0, 2), np.float32)
         self.last_rgb: Optional[Image] = None
         self.last_depth: Optional[Image] = None
+        self.rgb_buf: deque = deque(maxlen=10)              # recent frames, matched to depth by stamp
+        self.depth_buf: deque = deque(maxlen=8)
+        self._last_depth_used = None
         self.depth_info: Optional[CameraInfo] = None
         self.rgb_info: Optional[CameraInfo] = None
         self.last_seen: Dict[str, float] = {}
@@ -250,10 +290,7 @@ class AutonomyNode(Node):
         self.errors: List[str] = []
         self.oak_wanted = AUTOSTART_OAK
         self.oak_restart_after = time.time() + 3.0
-        self._view_cache: Dict[str, Tuple[float, bytes]] = {}
         self._oak_jpeg_cache: Tuple[int, bytes] = (0, b"")
-        self._walls_cache: Tuple[int, np.ndarray, np.ndarray] = (0, np.zeros((0, 3), np.float32),
-                                                                  np.zeros((0, 3), np.uint8))
 
         # navigation state
         self.nav: Dict[str, Any] = {"state": "idle", "goal": None, "patrol": False, "loops": 0,
@@ -297,6 +334,7 @@ class AutonomyNode(Node):
             self._error("nav2_msgs is not installed in the container - navigation disabled")
 
         self.create_timer(INTEGRATE_PERIOD, self._integrate_tick, callback_group=self.cb)
+        self.create_timer(1.0, self._mesh_tick, callback_group=self.cb)
         self.create_timer(0.2, self._obstacle_tick, callback_group=self.cb)
         self.create_timer(2.0, self._supervise_tick, callback_group=self.cb)
         log(f"ready - mode={self.mode} maps={MAPS_DIR} api=http://{API_HOST}:{API_PORT}")
@@ -317,6 +355,7 @@ class AutonomyNode(Node):
         data = np.array(msg.data, dtype=np.int8)
         with self.lock:
             self.grid = (data, info)
+            self.map_version += 1
 
     def _on_scan(self, msg: LaserScan) -> None:
         self._seen("scan")
@@ -333,6 +372,7 @@ class AutonomyNode(Node):
         with self.lock:
             if base is not None:
                 self.scan_base_xy = base[:, :2]
+                self.scan_buf.append((_stamp_sec(msg.header.stamp), msg.header.stamp, base[:, :2].copy()))
             if world is not None:
                 self.scan_map_xy = world[:, :2]
 
@@ -350,10 +390,12 @@ class AutonomyNode(Node):
     def _on_rgb(self, msg: Image) -> None:
         self._seen("oak_rgb")
         self.last_rgb = msg
+        self.rgb_buf.append(msg)
 
     def _on_depth(self, msg: Image) -> None:
         self._seen("oak_depth")
         self.last_depth = msg
+        self.depth_buf.append(msg)
 
     def _on_depth_info(self, msg: CameraInfo) -> None:
         self.depth_info = msg
@@ -393,9 +435,21 @@ class AutonomyNode(Node):
         t = tf.transform.translation
         return t.x, t.y, yaw_from_quat(tf.transform.rotation)
 
+    def _lookup_strict(self, target: str, source: str, stamp) -> Optional[np.ndarray]:
+        """4x4 transform at exactly `stamp` (no fallback to the latest TF: a wrong pose smears the model)."""
+        try:
+            tf = self.tf_buffer.lookup_transform(target, source, Time.from_msg(stamp), timeout=Duration(seconds=0.05))
+        except Exception:
+            return None
+        t, q = tf.transform.translation, tf.transform.rotation
+        T = np.eye(4)
+        T[:3, :3] = quat_to_matrix(q.x, q.y, q.z, q.w)
+        T[:3, 3] = (t.x, t.y, t.z)
+        return T
+
     # ---------------------------------------------------------------- 3D integration
     def _depth_frame(self, step: int, max_range: float):
-        """Latest depth -> (points in optical frame, pixel coords, depth msg) or None."""
+        """Latest depth -> (points in optical frame, pixel coords, depth msg) or None (obstacle cloud)."""
         depth_msg, info = self.last_depth, self.depth_info or self.rgb_info
         if depth_msg is None or info is None or time.time() - self.last_seen.get("oak_depth", 0) > 1.5:
             return None
@@ -408,50 +462,161 @@ class AutonomyNode(Node):
                                    min_range=0.2, max_range=max_range)
         return pts, pix, depth_msg, depth.shape
 
+    def _pick_depth(self):
+        """Newest depth frame that is at least TF_SETTLE_SEC old, so its exact-stamp TF is available."""
+        now = _stamp_sec(self.get_clock().now().to_msg())
+        frames = list(self.depth_buf)
+        for msg in reversed(frames):
+            age = now - _stamp_sec(msg.header.stamp)
+            if age >= TF_SETTLE_SEC or age < -1.0 or age > 30.0:  # clock mismatch -> just use the frame
+                return msg
+        return None
+
+    def _pick_rgb(self, stamp_sec: float) -> Optional[Image]:
+        best, best_dt = None, 1e9
+        for msg in list(self.rgb_buf):
+            dt = abs(_stamp_sec(msg.header.stamp) - stamp_sec)
+            if dt < best_dt:
+                best, best_dt = msg, dt
+        return best if best_dt <= RGB_SYNC_SEC else None
+
+    def _scan_at(self, stamp_sec: float):
+        """Lidar scan closest in time (robot frame) and the robot pose at that scan, for keyframes."""
+        best, best_dt = None, 1e9
+        for item in list(self.scan_buf):
+            dt = abs(item[0] - stamp_sec)
+            if dt < best_dt:
+                best, best_dt = item, dt
+        if best is None or best_dt > 0.15:
+            return None, None
+        T = self._lookup_strict("map", "base_footprint", best[1])
+        if T is None:
+            return None, None
+        return best[2], (float(T[0, 3]), float(T[1, 3]), math.atan2(T[1, 0], T[0, 0]))
+
     def _integrate_tick(self) -> None:
+        """Frame gate + fusion. A frame enters the model only when: its RGB is time-synced, the TF at its
+        exact stamp exists, the robot is not spinning fast, and its depth agrees with the lidar map."""
         try:
-            frame = self._depth_frame(step=4, max_range=DEPTH_MAX_M)
-            if frame is None:
-                return
-            pts, pix, depth_msg, shape = frame
-            if self.odom_ang_vel > 0.9:  # fast spin -> TF/time-sync errors smear the model
-                return
-            pose = self.robot_pose()
-            if pose is None:
-                return
-            world = self._tf_points(pts, depth_msg.header.frame_id, "map", depth_msg.header.stamp)
-            if world is None:
-                return
-            colors = np.full((pts.shape[0], 3), 150, np.uint8)
-            rgb_msg = self.last_rgb
-            if rgb_msg is not None and time.time() - self.last_seen.get("oak_rgb", 0) < 1.0:
-                rgb = image_to_numpy(rgb_msg)
-                if rgb is not None and rgb.ndim == 3:
-                    vy = (pix[:, 0] * rgb.shape[0] / shape[0]).astype(int).clip(0, rgb.shape[0] - 1)
-                    ux = (pix[:, 1] * rgb.shape[1] / shape[1]).astype(int).clip(0, rgb.shape[1] - 1)
-                    colors = rgb[vy, ux].astype(np.uint8)
-            keep = (world[:, 2] > -0.15) & (world[:, 2] < 2.6)
-            world, colors = world[keep], colors[keep]
             with self.lock:
                 mode = self.mode
             if mode != "mapping":
-                with self.lock:
-                    self.live_points = (world, colors)  # saved map stays untouched; show the live frame
+                return
+            depth_msg = self._pick_depth()
+            info = self.depth_info or self.rgb_info
+            if depth_msg is None or info is None or depth_msg is self._last_depth_used:
+                return
+            if time.time() - self.last_seen.get("oak_depth", 0) > 1.5:
+                return
+            self._last_depth_used = depth_msg
+            if self.odom_ang_vel > MAX_SPIN:
+                self.gate["rejected_spin"] += 1
+                return
+            pose = self.robot_pose()
+            if pose is None:
                 return
             moved = True
             if self.last_integrated_pose is not None:
                 lx, ly, lyaw = self.last_integrated_pose
                 dyaw = abs((pose[2] - lyaw + math.pi) % (2 * math.pi) - math.pi)
                 moved = math.hypot(pose[0] - lx, pose[1] - ly) > 0.04 or dyaw > math.radians(4)
-            if not moved and time.time() - self.last_integrate_ts < 5.0:
+            if not moved and time.time() - self.last_integrate_ts < 8.0:
                 return
-            with self.lock:
-                self.voxels.insert(world, colors)
-                self.live_points = None
+
+            T = self._lookup_strict("map", depth_msg.header.frame_id, depth_msg.header.stamp)
+            if T is None:
+                self.gate["no_tf"] += 1
+                return
+            depth = image_to_numpy(depth_msg)
+            if depth is None or depth.ndim != 2:
+                return
+            k = info.k
+            sx = depth.shape[1] / float(info.width or depth.shape[1])
+            sy = depth.shape[0] / float(info.height or depth.shape[0])
+            pts, pix, inc = scene3d.depth_to_points_filtered(depth, k[0] * sx, k[4] * sy, k[2] * sx, k[5] * sy,
+                                                              step=4, max_range=DEPTH_MAX_M)
+            if pts.shape[0] < 50:
+                return
+            stamp = _stamp_sec(depth_msg.header.stamp)
+            colors = np.full((pts.shape[0], 3), 150, np.uint8)
+            if time.time() - self.last_seen.get("oak_rgb", 0) < 2.0:  # RGB alive -> require a synced frame
+                rgb_msg = self._pick_rgb(stamp)
+                rgb = image_to_numpy(rgb_msg) if rgb_msg is not None else None
+                if rgb is None or rgb.ndim != 3:
+                    self.gate["no_rgb_sync"] += 1
+                    return
+                vy = (pix[:, 0] * rgb.shape[0] / depth.shape[0]).astype(int).clip(0, rgb.shape[0] - 1)
+                ux = (pix[:, 1] * rgb.shape[1] / depth.shape[1]).astype(int).clip(0, rgb.shape[1] - 1)
+                colors = rgb[vy, ux].astype(np.uint8)
+            world = (pts @ T[:3, :3].T + T[:3, 3]).astype(np.float32)
+
+            layers = self.get_layers()
+            residual, _ = scene3d.lidar_consistency(world, layers)
+            self.gate["last_residual"] = None if residual is None else round(residual, 3)
+            if residual is not None and residual > MAX_LIDAR_RESIDUAL:
+                self.gate["rejected_residual"] += 1
+                return
+            self.scene.add_frame(world, colors, T[:3, 3].copy(), inc, layers)
+            scan, scan_pose = self._scan_at(stamp)
+            self.keyframes.add(pts, colors, inc, T, scan, scan_pose)
+            self.gate["accepted"] += 1
             self.last_integrated_pose = pose
             self.last_integrate_ts = time.time()
         except Exception as exc:
             self._error(f"integrate: {exc}")
+            traceback.print_exc()
+
+    def _suppress_fn(self, layers: Optional[map2d.MapLayers]):
+        """Mesh triangles hidden in the browser model: floor-level ones (the floor is a textured plane)
+        and those on lidar walls (walls are extruded from the 2D map)."""
+        def suppress(pos: np.ndarray) -> np.ndarray:
+            hide = pos[:, 2] < 0.03
+            if layers is not None:
+                r, c, inside = layers.cell_of(pos[:, :2].astype(np.float64))
+                hide |= inside & (layers.wall_dist[r, c] < 0.07)
+            return hide
+        return suppress
+
+    def _mesh_tick(self) -> None:
+        if not self._mesh_guard.acquire(blocking=False):
+            return
+        try:
+            with self.lock:
+                mode = self.mode
+            if mode == "mapping":
+                self.scene.update_meshes(self._suppress_fn(self.get_layers()), max_blocks=250)
+        except Exception as exc:
+            self._error(f"mesh: {exc}")
+            traceback.print_exc()
+        finally:
+            self._mesh_guard.release()
+
+    # ---------------------------------------------------------------- 2D display layers
+    def get_layers(self, max_age: float = 2.5) -> Optional[map2d.MapLayers]:
+        """Cleaned map + vector walls, rebuilt at most every `max_age` s when /map (or, while mapping,
+        the camera height evidence) changed."""
+        with self.lock:
+            grid, mver, mode = self.grid, self.map_version, self.mode
+        if grid is None:
+            return None
+        with self._layers_lock:
+            key_ver, built = self._layers_key
+            stale = key_ver != mver or (mode == "mapping" and time.time() - built > 6.0)
+            if self._layers is not None and max_age > 0 and (not stale or time.time() - built < max_age):
+                return self._layers
+            data, info = grid
+            # walls vs furniture needs the camera height evidence of this mapping session; a loaded map
+            # serves the split stored with it (see scene_layers)
+            if mode == "mapping":
+                low = self.scene.columns.low_top
+            else:
+                sv = self._saved(self.active_map)
+                low = sv["low_top"] if sv else None
+            self._layers = map2d.build_layers(data, info.width, info.height, info.resolution, info.origin_x,
+                                              info.origin_y, with_frontiers=(mode == "mapping"), low_top=low)
+            self._layers_key = (mver, time.time())
+            self.layers_version += 1
+            return self._layers
 
     def _obstacle_tick(self) -> None:
         try:
@@ -504,44 +669,127 @@ class AutonomyNode(Node):
         return self.procs.owned_running("nav") or ProcessManager.any_running("bt_navigator")
 
     # ---------------------------------------------------------------- modes & maps
+    def _reset_scene(self) -> None:
+        """New empty 3D model + keyframes (a running refine of the previous session stops itself)."""
+        with self._mesh_guard:
+            self.scene = scene3d.Scene(VOXEL_SIZE)
+            self.session_gen += 1
+            self.keyframes.clear()
+            for k in self.gate:
+                self.gate[k] = None if k == "last_residual" else 0
+            self._live_pts_cache = (None, None, None)
+
     def start_mapping(self, reset: bool) -> Dict[str, Any]:
         self._stop_nav()
         self.procs.stop("loc", patterns=LOC_NODE_PATTERNS)
         if reset or not ProcessManager.any_running("slam_toolbox"):
             self._start_slam()
         with self.lock:
-            if reset or self.mode != "mapping":
-                self.voxels = VoxelMap(VOXEL_SIZE)
+            fresh = reset or self.mode != "mapping"
+            if fresh:
                 self.grid = None
+                self.map_version += 1
             self.mode = "mapping"
             self.active_map = None
-            self.live_points = None
             self.waypoints = []
             self.last_integrated_pose = None
+        if fresh:
+            self._reset_scene()
+            with self._layers_lock:
+                self._layers = None
         if not self.oak_wanted or not ProcessManager.any_running("__node:=oak"):
             threading.Thread(target=self.start_oak, daemon=True).start()
         return {"ok": True, "message": "מיפוי חדש התחיל" if reset else "המיפוי ממשיך"}
 
     def list_maps(self) -> List[Dict[str, Any]]:
+        ts, cached = self._maps_cache
+        if time.time() - ts < 3.0:
+            return cached
         out = []
         for d in sorted(MAPS_DIR.iterdir() if MAPS_DIR.exists() else [], key=lambda p: p.stat().st_mtime, reverse=True):
             meta_path = d / "meta.json"
-            if not d.is_dir() or not meta_path.exists():
+            if not d.is_dir() or d.name.startswith(".") or not meta_path.exists():
                 continue
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except Exception:
                 continue
             out.append({"id": d.name, "name": meta.get("name", d.name), "created_at": meta.get("created_at", ""),
-                        "voxels": meta.get("voxels", 0), "waypoints": len(meta.get("waypoints", [])),
-                        "area_m2": meta.get("area_m2")})
+                        "voxels": meta.get("triangles", meta.get("voxels", 0)),
+                        "waypoints": len(meta.get("waypoints", [])), "area_m2": meta.get("area_m2"),
+                        "has_scene": (d / "scene.bin.gz").exists(), "scene_refined": bool(meta.get("scene_refined"))})
+        self._maps_cache = (time.time(), out)
         return out
+
+    def _saved(self, map_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Files of a saved map, cached until its meta.json changes (meta is always written last)."""
+        if not map_id:
+            return None
+        d = MAPS_DIR / safe_name(map_id)
+        meta_path = d / "meta.json"
+        if not meta_path.exists():
+            return None
+        mtime = meta_path.stat().st_mtime
+        hit = self._saved_cache.get(d.name)
+        if hit is not None and hit["mtime"] == mtime:
+            return hit
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        sv: Dict[str, Any] = {"id": d.name, "dir": d, "mtime": mtime, "meta": meta,
+                              "version": int(mtime * 1000) & 0x7FFFFFFF}
+        sv["grid"] = load_saved_grid(d)
+        classes = wall_mask = None
+        if (d / "masks.npz").exists():
+            with np.load(d / "masks.npz") as z:
+                classes, wall_mask = z["classes"], z["wall_mask"].astype(bool)
+        sv["classes"], sv["wall_mask"] = classes, wall_mask
+        sv["layers_json"] = json.loads((d / "layers.json").read_text(encoding="utf-8")) \
+            if (d / "layers.json").exists() else None
+        sv["floor_meta"] = json.loads((d / "floor.json").read_text(encoding="utf-8")) \
+            if (d / "floor.json").exists() else None
+        sv["low_top"] = None
+        if classes is not None and sv["grid"] is not None:
+            info = sv["grid"][1]
+            low = (classes == map2d.WALL) & ~wall_mask
+
+            def low_top(xy: np.ndarray, low=low, info=info) -> np.ndarray:
+                c = np.floor((xy[:, 0] - info.origin_x) / info.resolution).astype(np.int64)
+                r = np.floor((xy[:, 1] - info.origin_y) / info.resolution).astype(np.int64)
+                ok = (r >= 0) & (r < low.shape[0]) & (c >= 0) & (c < low.shape[1])
+                out = np.full(xy.shape[0], np.nan, np.float32)
+                hit = np.zeros(xy.shape[0], bool)
+                hit[ok] = low[r[ok], c[ok]]
+                out[hit] = 0.5
+                return out
+            sv["low_top"] = low_top
+        self._saved_cache[d.name] = sv
+        return sv
+
+    @staticmethod
+    def _write_atomic(path: Path, data: bytes) -> None:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+
+    def _write_scene_files(self, d: Path, scene: "scene3d.Scene") -> None:
+        self._write_atomic(d / "scene.bin.gz", scene3d.gzip_bytes(scene.blocks_blob(0)))
+        fl = scene.floor.image()
+        if fl is not None:
+            self._write_atomic(d / "floor.png", scene3d.png_bytes(fl[0]))
+            self._write_atomic(d / "floor.json", json.dumps(fl[1]).encode())
+
+    def _write_preview_iso(self, d: Path, scene: "scene3d.Scene", layers: Optional[map2d.MapLayers]) -> None:
+        _, blocks = scene3d.unpack_blob(scene.blocks_blob(0))
+        info = None if layers is None else R.GridInfo(layers.width, layers.height, layers.resolution,
+                                                      layers.origin_x, layers.origin_y)
+        fl = scene.floor.image()
+        jpg = self._preview_jpeg(blocks, None if layers is None else layers.classes,
+                                 None if layers is None else layers.wall_mask, info, fl, "iso", 0.0, 640, 360, None)
+        self._write_atomic(d / "preview_iso.jpg", jpg)
 
     def save_map(self, name: str) -> Dict[str, Any]:
         sid = safe_name(name) or time.strftime("map_%Y%m%d_%H%M%S")
         with self.lock:
-            grid = self.grid
-            voxels = self.voxels
+            grid, mode, active = self.grid, self.mode, self.active_map
             waypoints = list(self.waypoints)
         if grid is None:
             return {"ok": False, "message": "אין עדיין מפה דו-ממדית (/map) לשמירה. ודא ש-SLAM רץ ושהרובוט זז מעט."}
@@ -549,24 +797,108 @@ class AutonomyNode(Node):
         d.mkdir(parents=True, exist_ok=True)
         data, info = grid
         R.write_pgm_yaml(data, info, d / "map.pgm", d / "map.yaml")
-        voxels.save(d / "voxels.npz")
+        layers = self.get_layers(max_age=0.0)
+        if layers is not None:
+            lj = layers.to_json()
+            lj["frontiers"] = []
+            lj["wall_height"] = WALL_HEIGHT
+            (d / "layers.json").write_text(json.dumps(lj), encoding="utf-8")
+            np.savez_compressed(d / "masks.npz", classes=layers.classes, wall_mask=layers.wall_mask)
+            (d / "raster.png").write_bytes(scene3d.png_bytes(map2d.classes_png(layers)))
         area = float(np.count_nonzero((data >= 0) & (data < 50))) * info.resolution ** 2
+        old_meta: Dict[str, Any] = {}
+        if (d / "meta.json").exists():
+            try:
+                old_meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            except Exception:
+                pass
         meta = {"name": name.strip() or sid, "id": sid, "created_at": time.strftime("%Y-%m-%d %H:%M"),
-                "voxels": len(voxels), "voxel_size": voxels.voxel_size, "waypoints": waypoints,
-                "area_m2": round(area, 1), "resolution": info.resolution}
-        (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+                "voxel_size": VOXEL_SIZE, "waypoints": waypoints, "area_m2": round(area, 1),
+                "resolution": info.resolution, "wall_height": WALL_HEIGHT}
+        refine_files: List[Path] = []
+        if mode == "mapping":
+            scene = self.scene
+            with self._mesh_guard:
+                scene.remesh_all(self._suppress_fn(layers))
+            self._write_scene_files(d, scene)
+            meta.update(triangles=scene.triangles, scene_epoch=scene.epoch, scene_version=scene.mesh_version,
+                        frames=scene.stats["frames"], scene_refined=False)
+            refine_files = self.keyframes.files()
+        else:
+            # localization: the 3D model is the loaded map's, keep (or copy) it
+            src = MAPS_DIR / active if active else None
+            if src is not None and src.resolve() != d.resolve():
+                for fn in ("scene.bin.gz", "floor.png", "floor.json", "preview_iso.jpg"):
+                    if (src / fn).exists():
+                        shutil.copy2(src / fn, d / fn)
+            src_meta = (self._saved(active) or {}).get("meta", {}) if active else old_meta
+            for k in ("triangles", "scene_epoch", "scene_version", "frames", "scene_refined", "refine"):
+                if k in src_meta:
+                    meta[k] = src_meta[k]
+        meta["voxels"] = meta.get("triangles", 0)
         try:
-            (d / "preview_iso.jpg").write_bytes(self.render_overview("iso", 0, 640, 360, None, voxels=voxels,
-                                                                    robot=False, grid=grid))
-            img, _ = R.render_map2d(data, info, target_px=480)
-            (d / "preview_2d.jpg").write_bytes(R.encode_jpeg(img, 80))
+            if layers is not None:
+                img, _ = map2d.render_layers(layers, target_px=480)
+                (d / "preview_2d.jpg").write_bytes(R.encode_jpeg(img, 82))
+            if mode == "mapping":
+                self._write_preview_iso(d, self.scene, layers)
         except Exception as exc:
             self._error(f"preview: {exc}")
+            traceback.print_exc()
+        (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        self._saved_cache.pop(sid, None)
+        self._maps_cache = (0.0, [])
         with self.lock:
             if self.mode == "localization":
                 self.active_map = sid
-        log(f"saved map {sid}: {len(voxels)} voxels, {area:.1f} m2")
-        return {"ok": True, "id": sid, "message": f"המפה '{meta['name']}' נשמרה ({len(voxels)} ווקסלים, {area:.0f} מ\"ר)"}
+        tri = int(meta.get("triangles", 0))
+        log(f"saved map {sid}: {tri} triangles, {area:.1f} m2, {len(refine_files)} keyframes")
+        msg = f"המפה '{meta['name']}' נשמרה ({area:.0f} מ\"ר)"
+        if len(refine_files) >= 5 and layers is not None:
+            threading.Thread(target=self._refine_worker, args=(sid, refine_files, layers, self.session_gen),
+                             daemon=True, name="refine").start()
+            msg += ". המודל התלת-ממדי מחודד ברקע"
+        return {"ok": True, "id": sid, "message": msg}
+
+    def _refine_worker(self, sid: str, files: List[Path], layers: map2d.MapLayers, gen: int) -> None:
+        """Re-fuses the saved session with every keyframe re-aligned to the final 2D map, then replaces
+        the saved 3D files. Runs at low priority next to the live mapping."""
+        self.refine = {"state": "running", "progress": 0.0, "map_id": sid, "report": None}
+        try:
+            try:
+                os.nice(5)
+            except Exception:
+                pass
+
+            def progress(p: float) -> None:
+                self.refine["progress"] = round(p, 3)
+
+            scene, report = scene3d.refuse_keyframes(files, layers, VOXEL_SIZE, progress=progress,
+                                                     should_stop=lambda: self.session_gen != gen)
+            scene.remesh_all(self._suppress_fn(layers))
+            d = MAPS_DIR / sid
+            meta_path = d / "meta.json"
+            if not meta_path.exists():
+                raise RuntimeError("the map was deleted")
+            self._write_scene_files(d, scene)
+            try:
+                self._write_preview_iso(d, scene, layers)
+            except Exception as exc:
+                self._error(f"preview: {exc}")
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta.update(triangles=scene.triangles, voxels=scene.triangles, scene_epoch=scene.epoch,
+                        scene_version=scene.mesh_version, scene_refined=True, refine=report)
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+            self._saved_cache.pop(sid, None)
+            self._maps_cache = (0.0, [])
+            self.refine = {"state": "done", "progress": 1.0, "map_id": sid, "report": report}
+            log(f"refined map {sid}: {report}")
+        except InterruptedError:
+            self.refine = {"state": "idle", "progress": 0.0, "map_id": sid, "report": None}
+        except Exception as exc:
+            self._error(f"refine {sid}: {exc}")
+            traceback.print_exc()
+            self.refine = {"state": "failed", "progress": 0.0, "map_id": sid, "report": str(exc)}
 
     def delete_map(self, map_id: str) -> Dict[str, Any]:
         d = MAPS_DIR / safe_name(map_id)
@@ -575,14 +907,16 @@ class AutonomyNode(Node):
         if self.active_map == d.name:
             return {"ok": False, "message": "לא ניתן למחוק את המפה הפעילה. עבור קודם למיפוי חדש."}
         shutil.rmtree(d)
+        self._saved_cache.pop(d.name, None)
+        self._maps_cache = (0.0, [])
         return {"ok": True, "message": "המפה נמחקה"}
 
     def load_map(self, map_id: str) -> Dict[str, Any]:
         d = MAPS_DIR / safe_name(map_id)
         if not (d / "map.yaml").exists():
             return {"ok": False, "message": "המפה לא נמצאה"}
-        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
-        voxels = VoxelMap.load(d / "voxels.npz") if (d / "voxels.npz").exists() else VoxelMap(VOXEL_SIZE)
+        sv = self._saved(d.name)
+        meta = sv["meta"] if sv else {}
         grid = load_saved_grid(d)
 
         self._stop_nav()
@@ -590,13 +924,15 @@ class AutonomyNode(Node):
         self.procs.stop("loc", patterns=LOC_NODE_PATTERNS)
         self.procs.start("loc", "ros2 launch nav2_bringup localization_launch.py use_sim_time:=false "
                                 f"autostart:=true params_file:={NAV2_PARAMS} map:={d / 'map.yaml'}")
+        self._reset_scene()  # the 3D model shown is the saved one (served from the map folder)
         with self.lock:
             self.mode = "localization"
             self.active_map = d.name
-            self.voxels = voxels
             self.grid = grid
+            self.map_version += 1
             self.waypoints = [list(map(float, w)) for w in meta.get("waypoints", [])]
-            self.live_points = None
+        with self._layers_lock:
+            self._layers = None
         self._start_nav()
         if not ProcessManager.any_running("__node:=oak"):
             threading.Thread(target=self.start_oak, daemon=True).start()
@@ -917,35 +1253,71 @@ class AutonomyNode(Node):
             self._explore_set(active=False, phase="failed")
             self._set_nav(state="failed", exploring=False, message=f"החקירה נעצרה בשגיאה: {exc}")
 
-    # ---------------------------------------------------------------- rendering
-    def _walls(self, grid) -> Tuple[np.ndarray, np.ndarray]:
-        """3D walls extruded from the lidar map (cached per map update)."""
-        if grid is None:
-            return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8)
-        key = id(grid)
-        if self._walls_cache[0] != key:
-            self._walls_cache = (key, *R.grid_wall_points(grid[0], grid[1], z_step=self.voxels.voxel_size))
-        return self._walls_cache[1], self._walls_cache[2]
+    # ---------------------------------------------------------------- rendering (server-side fallbacks)
+    # The main 3D view is drawn by the browser (three.js) from /scene/*. These JPEGs are for saved-map
+    # thumbnails and older clients.
+    def _preview_jpeg(self, blocks, classes, wall_mask, info, floor, view: str, az: float, w: int, h: int,
+                      zmax: Optional[float], robot=None, plan=None) -> bytes:
+        pts, cols = R.scene_points(blocks, classes, wall_mask, info, floor,
+                                   wall_height=min(WALL_HEIGHT, 1.2), z_max=zmax)
+        if pts.shape[0] == 0:
+            img = R._background(w, h)
+            self._stamp(img, "empty model - drive the robot with SLAM / OAK running")
+            return R.encode_jpeg(img, 80)
+        bmin, bmax = R.robust_bounds(pts)
+        cam = R.overview_camera(bmin.copy(), bmax.copy(), view, az, w, h)
+        img = R.render_view(pts, cols, cam, w, h, VOXEL_SIZE, robot=robot, path_xy=plan, fog_far=1e9)
+        return R.encode_jpeg(img, 85)
+
+    def _live_points(self, zmax: Optional[float]) -> Tuple[np.ndarray, np.ndarray]:
+        """Live scene as points (cached until the meshes / layers / floor change)."""
+        layers = self.get_layers()
+        key = (self.scene.epoch, self.scene.mesh_version, self.layers_version, self.scene.floor.version, zmax)
+        if self._live_pts_cache[0] == key:
+            return self._live_pts_cache[1], self._live_pts_cache[2]
+        _, blocks = scene3d.unpack_blob(self.scene.blocks_blob(0))
+        info = None if layers is None else R.GridInfo(layers.width, layers.height, layers.resolution,
+                                                      layers.origin_x, layers.origin_y)
+        pts, cols = R.scene_points(blocks, None if layers is None else layers.classes,
+                                   None if layers is None else layers.wall_mask, info, self.scene.floor.image(),
+                                   wall_height=min(WALL_HEIGHT, 1.2), z_max=zmax)
+        self._live_pts_cache = (key, pts, cols)
+        return pts, cols
+
+    def _saved_points(self, sv: Dict[str, Any], zmax: Optional[float]) -> Tuple[np.ndarray, np.ndarray]:
+        key = ("pts", zmax)
+        if key in sv:
+            return sv[key]
+        d = sv["dir"]
+        blocks = []
+        if (d / "scene.bin.gz").exists():
+            _, blocks = scene3d.unpack_blob(gzip.decompress((d / "scene.bin.gz").read_bytes()))
+        floor = None
+        if (d / "floor.png").exists() and sv["floor_meta"] and R.cv2 is not None:
+            img = R.cv2.imdecode(np.fromfile(str(d / "floor.png"), np.uint8), R.cv2.IMREAD_UNCHANGED)
+            if img is not None and img.ndim == 3 and img.shape[2] == 4:
+                floor = (R.cv2.cvtColor(img, R.cv2.COLOR_BGRA2RGBA), sv["floor_meta"])
+        info = sv["grid"][1] if sv["grid"] is not None else None
+        sv[key] = R.scene_points(blocks, sv["classes"], sv["wall_mask"], info, floor,
+                                 wall_height=min(WALL_HEIGHT, 1.2), z_max=zmax)
+        return sv[key]
+
+    def _active_saved(self) -> Optional[Dict[str, Any]]:
+        with self.lock:
+            mode, active = self.mode, self.active_map
+        return self._saved(active) if mode == "localization" and active else None
 
     def render_chase(self, w: int, h: int, zmax: Optional[float]) -> bytes:
         pose = self.robot_pose()
         with self.lock:
-            pts, cols = self.voxels.points(min_hits=2 if len(self.voxels) > 20000 else 1, z_max=zmax)
-            live = self.live_points
             scan = self.scan_map_xy.copy()
             plan = self.plan_xy.copy()
-            grid = self.grid
-        wall_pts, wall_cols = self._walls(grid)
-        pts = np.concatenate([wall_pts, pts])
-        cols = np.concatenate([wall_cols, cols])
-        if live is not None and live[0].shape[0]:
-            pts = np.concatenate([pts, live[0]])
-            cols = np.concatenate([cols, live[1]])
+        sv = self._active_saved()
+        pts, cols = self._saved_points(sv, zmax) if sv else self._live_points(zmax)
         x, y, yaw = pose if pose else (0.0, 0.0, 0.0)
-        # keep only the neighbourhood (fast on the Pi)
         near = (np.abs(pts[:, 0] - x) < 8) & (np.abs(pts[:, 1] - y) < 8)
         cam = R.chase_camera(x, y, yaw)
-        img = R.render_view(pts[near], cols[near], cam, w, h, self.voxels.voxel_size,
+        img = R.render_view(pts[near], cols[near], cam, w, h, VOXEL_SIZE,
                             robot=(x, y, yaw) if pose else None, scan_xy=scan, path_xy=plan,
                             grid_center=np.array([x, y, 0.0]))
         if pose is None:
@@ -953,26 +1325,20 @@ class AutonomyNode(Node):
         return R.encode_jpeg(img, 75)
 
     def render_overview(self, view: str, az: float, w: int, h: int, zmax: Optional[float],
-                        voxels: Optional[VoxelMap] = None, robot: bool = True, grid=None) -> bytes:
+                        map_id: Optional[str] = None) -> bytes:
+        sv = self._saved(map_id) if map_id else self._active_saved()
+        live = not map_id
+        pts, cols = self._saved_points(sv, zmax) if sv else self._live_points(zmax)
         with self.lock:
-            vm = voxels or self.voxels
-            pts, cols = vm.points(min_hits=2 if len(vm) > 20000 else 1, z_max=zmax)
-            plan = self.plan_xy.copy()
-            if voxels is None and grid is None:
-                grid = self.grid
-        if grid is not None:
-            wall_pts, wall_cols = (self._walls(grid) if grid is self.grid
-                                   else R.grid_wall_points(grid[0], grid[1], z_step=vm.voxel_size))
-            pts = np.concatenate([wall_pts, pts])
-            cols = np.concatenate([wall_cols, cols])
-        pose = self.robot_pose() if robot else None
+            plan = self.plan_xy.copy() if live else None
+        pose = self.robot_pose() if live else None
         if pts.shape[0] == 0:
             img = R._background(w, h)
             self._stamp(img, "empty model - drive the robot with SLAM / OAK running")
             return R.encode_jpeg(img, 80)
-        bmin, bmax = pts.min(axis=0), pts.max(axis=0)
+        bmin, bmax = R.robust_bounds(pts)
         cam = R.overview_camera(bmin.copy(), bmax.copy(), view, az, w, h)
-        img = R.render_view(pts, cols, cam, w, h, vm.voxel_size, robot=pose, path_xy=plan, fog_far=1e9)
+        img = R.render_view(pts, cols, cam, w, h, VOXEL_SIZE, robot=pose, path_xy=plan, fog_far=1e9)
         return R.encode_jpeg(img, 85)
 
     @staticmethod
@@ -983,16 +1349,97 @@ class AutonomyNode(Node):
 
     def render_map2d(self, target_px: int) -> Tuple[Optional[bytes], Optional[Dict]]:
         with self.lock:
-            grid = self.grid
             scan = self.scan_map_xy.copy()
             plan = self.plan_xy.copy()
             wps = [tuple(w) for w in self.waypoints]
             goal = self.nav.get("goal") if self.nav.get("state") in ("starting", "navigating") else None
-        if grid is None:
+        layers = self.get_layers()
+        if layers is None:
             return None, None
-        img, meta = R.render_map2d(grid[0], grid[1], target_px=target_px, robot=self.robot_pose(), scan_xy=scan,
-                                   path_xy=plan, goal=tuple(goal) if goal else None, waypoints=wps)
+        img, meta = map2d.render_layers(layers, target_px=target_px, robot=self.robot_pose(), scan_xy=scan,
+                                        path_xy=plan, goal=tuple(goal) if goal else None, waypoints=wps)
         return R.encode_png(img), meta
+
+    # ---------------------------------------------------------------- scene API (browser renderer)
+    def _scene_source(self, map_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Saved map to serve (explicit ?map=, or the map loaded for localization), or None = live."""
+        return self._saved(map_id) if map_id else self._active_saved()
+
+    def scene_layers(self, map_id: Optional[str], since: Optional[str]) -> Dict[str, Any]:
+        sv = self._scene_source(map_id)
+        if sv is not None:
+            meta = sv["meta"]
+            version = f"s{sv['version']}"
+            head = {"source": "saved", "map_id": sv["id"], "version": version,
+                    "floor_version": version if sv["floor_meta"] else None,
+                    "scene": {"epoch": meta.get("scene_epoch", 0), "version": meta.get("scene_version", 0),
+                              "refined": bool(meta.get("scene_refined"))}, "floor": sv["floor_meta"]}
+            if since == version:
+                return dict(head, unchanged=True)
+            lj = dict(sv["layers_json"] or {})
+            lj.setdefault("wall_height", meta.get("wall_height", WALL_HEIGHT))
+            lj["frontiers"] = []
+            return dict(head, layers=lj if sv["layers_json"] else None)
+        layers = self.get_layers()
+        fl_ver = self.scene.floor.version
+        version = f"l{self.layers_version}"
+        floor_meta = None
+        if fl_ver:
+            fl = self._floor_png()
+            floor_meta = fl[1] if fl else None
+        head = {"source": "live", "map_id": None, "version": version, "floor_version": f"f{fl_ver}" if fl_ver else None,
+                "scene": {"epoch": self.scene.epoch, "version": self.scene.mesh_version, "refined": False},
+                "floor": floor_meta}
+        if since == version:
+            return dict(head, unchanged=True)
+        lj = None
+        if layers is not None:
+            lj = layers.to_json()
+            lj["wall_height"] = WALL_HEIGHT
+        return dict(head, layers=lj)
+
+    def scene_raster(self, map_id: Optional[str]) -> Optional[bytes]:
+        sv = self._scene_source(map_id)
+        if sv is not None:
+            p = sv["dir"] / "raster.png"
+            return p.read_bytes() if p.exists() else None
+        layers = self.get_layers()
+        if layers is None:
+            return None
+        if self._raster_cache[0] != self.layers_version:
+            self._raster_cache = (self.layers_version, scene3d.png_bytes(map2d.classes_png(layers)))
+        return self._raster_cache[1]
+
+    def _floor_png(self) -> Optional[Tuple[bytes, Dict]]:
+        key = (self.scene.epoch, self.scene.floor.version)
+        if self._floor_cache[0] == key:
+            return (self._floor_cache[1], self._floor_cache[2]) if self._floor_cache[1] else None
+        fl = self.scene.floor.image()
+        self._floor_cache = (key, scene3d.png_bytes(fl[0]), fl[1]) if fl else (key, b"", None)
+        return (self._floor_cache[1], self._floor_cache[2]) if fl else None
+
+    def scene_floor(self, map_id: Optional[str]) -> Optional[bytes]:
+        sv = self._scene_source(map_id)
+        if sv is not None:
+            p = sv["dir"] / "floor.png"
+            return p.read_bytes() if p.exists() else None
+        fl = self._floor_png()
+        return fl[0] if fl else None
+
+    def scene_blocks(self, map_id: Optional[str], since: int, epoch: Optional[int]) -> bytes:
+        """gzip'ed UGS1 blob: blocks changed after `since` (all of them when the epoch differs)."""
+        sv = self._scene_source(map_id)
+        if sv is not None:
+            meta = sv["meta"]
+            ep, ver = int(meta.get("scene_epoch", 0)), int(meta.get("scene_version", 0))
+            p = sv["dir"] / "scene.bin.gz"
+            if (epoch == ep and since >= ver) or not p.exists():
+                return scene3d.gzip_bytes(scene3d._pack_header(ep, ver, 0, VOXEL_SIZE))
+            return p.read_bytes()
+        sc = self.scene
+        if epoch is not None and epoch != sc.epoch:
+            since = 0
+        return scene3d.gzip_bytes(sc.blocks_blob(since))
 
     def oak_jpeg(self, quality: int = 70) -> Optional[bytes]:
         msg = self.last_rgb
@@ -1019,8 +1466,8 @@ class AutonomyNode(Node):
                 "ts": time.time(),
                 "mode": self.mode,
                 "active_map": self.active_map,
-                "voxels": len(self.voxels),
-                "voxel_size": self.voxels.voxel_size,
+                "voxels": self.scene.triangles,
+                "voxel_size": VOXEL_SIZE,
                 "waypoints": self.waypoints,
                 "nav": nav,
                 "explore": {k: v for k, v in self.explore.items() if k != "save_name"},
@@ -1043,6 +1490,26 @@ class AutonomyNode(Node):
             "lidar": ProcessManager.any_running("ldlidar"),
         }
         st["oak_wanted"] = self.oak_wanted
+        sc = self.scene
+        sv = self._active_saved()
+        st["scene"] = {
+            "source": "saved" if sv else "live",
+            "epoch": int(sv["meta"].get("scene_epoch", 0)) if sv else sc.epoch,
+            "version": int(sv["meta"].get("scene_version", 0)) if sv else sc.mesh_version,
+            "triangles": int(sv["meta"].get("triangles", 0)) if sv else sc.triangles,
+            "blocks": len(sc.meshes), "frames": sc.stats["frames"], "keyframes": self.keyframes.count,
+            "gate": dict(self.gate),
+        }
+        if sv:
+            st["voxels"] = st["scene"]["triangles"]
+        st["layers_version"] = f"s{sv['version']}" if sv else f"l{self.layers_version}"
+        with self.lock:
+            plan = self.plan_xy
+        if plan.shape[0] > 60:
+            plan = plan[np.linspace(0, plan.shape[0] - 1, 60).astype(int)]
+        st["plan_xy"] = np.round(plan, 2).tolist()
+        st["refine"] = dict(self.refine)
+        st["wall_height"] = WALL_HEIGHT
         st["saved_maps"] = self.list_maps()
         return st
 
@@ -1098,7 +1565,9 @@ class AutonomyNode(Node):
             return {"ok": True, "message": "מצלמת ה-OAK שוחררה מ-ROS"}
         if a == "clear_3d":
             with self.lock:
-                self.voxels = VoxelMap(VOXEL_SIZE)
+                if self.mode != "mapping":
+                    return {"ok": False, "message": "איפוס המודל אפשרי רק בזמן מיפוי"}
+            self._reset_scene()
             return {"ok": True, "message": "המודל התלת-ממדי אופס"}
         return {"ok": False, "message": f"פעולה לא מוכרת: {a}"}
 
@@ -1153,16 +1622,13 @@ def make_handler(node: AutonomyNode):
                         if view == "chase":
                             jpg = node.render_chase(w, h, zmax)
                         else:
-                            vm, grid = None, None
-                            if q.get("map"):
-                                d = MAPS_DIR / safe_name(q["map"])
-                                vm = VoxelMap.load(d / "voxels.npz") if (d / "voxels.npz").exists() else VoxelMap(VOXEL_SIZE)
-                                grid = load_saved_grid(d)
                             jpg = node.render_overview("top" if view == "top" else "iso", float(q.get("az", 0)),
-                                                       w, h, zmax, voxels=vm, robot=vm is None, grid=grid)
+                                                       w, h, zmax, map_id=q.get("map") or None)
                     finally:
                         node.render_lock.release()
                     return self._send(200, jpg, "image/jpeg")
+                if u.path.startswith("/scene/"):
+                    return self._scene(u.path, q)
                 m = re.match(r"^/maps/([^/]+)/preview_(iso|2d)\.jpg$", unquote(u.path))
                 if m:
                     p = MAPS_DIR / safe_name(m.group(1)) / f"preview_{m.group(2)}.jpg"
@@ -1172,6 +1638,22 @@ def make_handler(node: AutonomyNode):
                 node._error(f"GET {u.path}: {exc}")
                 traceback.print_exc()
                 return self._json({"ok": False, "message": str(exc)}, 500)
+
+        def _scene(self, path: str, q: Dict[str, str]):
+            map_id = safe_name(q.get("map", "")) or None
+            if path == "/scene/layers.json":
+                return self._json(node.scene_layers(map_id, q.get("since")))
+            if path == "/scene/raster.png":
+                png = node.scene_raster(map_id)
+                return self._send(200, png, "image/png") if png else self._json({"ok": False}, 404)
+            if path == "/scene/floor.png":
+                png = node.scene_floor(map_id)
+                return self._send(200, png, "image/png") if png else self._json({"ok": False}, 404)
+            if path == "/scene/blocks.bin":
+                ep = q.get("epoch")
+                blob = node.scene_blocks(map_id, int(q.get("since", 0) or 0), int(ep) if ep else None)
+                return self._send(200, blob, "application/octet-stream", {"Content-Encoding": "gzip"})
+            return self._json({"ok": False, "message": "not found"}, 404)
 
         def do_POST(self):  # noqa: N802
             try:

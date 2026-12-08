@@ -280,6 +280,63 @@ def grid_wall_points(data: np.ndarray, info: GridInfo, height: float = 0.5, z_st
     return pts, colors
 
 
+_LIGHT = np.array([0.35, 0.25, 0.9]) / np.linalg.norm([0.35, 0.25, 0.9])
+
+
+def scene_points(blocks: list, classes: Optional[np.ndarray], wall_mask: Optional[np.ndarray],
+                 info: Optional[GridInfo], floor: Optional[Tuple[np.ndarray, dict]] = None,
+                 wall_height: float = 1.0, furniture_height: float = 0.45, z_max: Optional[float] = None,
+                 max_floor: int = 120000) -> Tuple[np.ndarray, np.ndarray]:
+    """Point set approximating the layered scene for the server-side (JPEG) previews.
+
+    blocks: scene3d.unpack_blob(...)[1]; mesh vertices are lit with their normals (Lambert).
+    classes / wall_mask: map2d layers (walls tall, other obstacles low furniture), extruded.
+    floor: scene3d FloorLayer.image() (RGBA, row 0 = highest y) + meta, drawn at z = 0."""
+    P, C = [], []
+    for b in blocks:
+        if "pos" not in b:
+            continue
+        n = b["normal"].astype(np.float32) / 127.0
+        lam = 0.5 + 0.5 * np.clip(n @ _LIGHT, 0.0, 1.0)
+        P.append(np.asarray(b["pos"], np.float32))
+        C.append(np.clip(b["rgb"].astype(np.float32) * lam[:, None], 0, 255).astype(np.uint8))
+    if classes is not None and info is not None:
+        occ = classes == 2
+        tall = wall_mask if wall_mask is not None else occ
+        for mask, h in ((tall, wall_height), (occ & ~tall, furniture_height)):
+            if not mask.any():
+                continue
+            g = np.where(mask, 100, 0).astype(np.int8).ravel()
+            p, c = grid_wall_points(g, info, height=h, z_step=0.05)
+            P.append(p)
+            C.append(c)
+    if floor is not None:
+        img, meta = floor
+        rows, cols = np.nonzero(img[:, :, 3] > 100)
+        if rows.size > max_floor:
+            sel = np.linspace(0, rows.size - 1, max_floor).astype(int)
+            rows, cols = rows[sel], cols[sel]
+        H, cell = img.shape[0], float(meta["cell"])
+        x = meta["origin_x"] + (cols + 0.5) * cell
+        y = meta["origin_y"] + (H - 1 - rows + 0.5) * cell
+        P.append(np.stack([x, y, np.full_like(x, 0.005)], axis=1).astype(np.float32))
+        C.append((img[rows, cols, :3].astype(np.float32) * 0.85).astype(np.uint8))
+    if not P:
+        return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8)
+    pts, cols_ = np.concatenate(P), np.concatenate(C)
+    if z_max is not None:
+        keep = pts[:, 2] <= z_max
+        pts, cols_ = pts[keep], cols_[keep]
+    return pts, cols_
+
+
+def robust_bounds(points: np.ndarray, q: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
+    """Bounding box without the far outliers (a few stray points must not shrink the whole picture)."""
+    lo = np.percentile(points, q, axis=0) - 0.3
+    hi = np.percentile(points, 100 - q, axis=0) + 0.3
+    return lo, hi
+
+
 def world_to_px(x: float, y: float, info: GridInfo, scale: int) -> Tuple[int, int]:
     u = (x - info.origin_x) / info.resolution * scale
     v = (info.height - (y - info.origin_y) / info.resolution) * scale

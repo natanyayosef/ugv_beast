@@ -10,6 +10,8 @@ import {
   Map as MapIcon,
   MapPin,
   Minimize2,
+  Navigation,
+  Palette,
   Minus,
   Play,
   Plus,
@@ -25,7 +27,7 @@ import {
   Video,
 } from 'lucide-react';
 import { CameraViewport } from '../components/cameras/CameraViewport';
-import { Full3DView, LidarRadar, Live3DView, Map2DView } from '../components/map/AutonomyViews';
+import { CUT_HEIGHT, Full3DView, LidarRadar, Live3DView, Map2DView } from '../components/map/AutonomyViews';
 import { apiClient } from '../services/apiClient';
 import { autonomyStore, useAutonomyStore, type MapTool, type StageView } from '../stores/autonomyStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
@@ -36,6 +38,12 @@ const STAGE_TABS: Array<{ id: StageView; label: string; icon: React.ReactNode }>
   { id: 'live3d', label: 'תלת-ממד חי', icon: <Video size={16} strokeWidth={1.75} /> },
   { id: 'full3d', label: 'מודל מלא', icon: <Box size={16} strokeWidth={1.75} /> },
   { id: 'radar', label: 'לידר', icon: <Radar size={16} strokeWidth={1.75} /> },
+];
+
+const COLOR_MODES: Array<{ id: 'rgb' | 'height' | 'clay'; label: string }> = [
+  { id: 'rgb', label: 'צבע אמיתי' },
+  { id: 'height', label: 'לפי גובה' },
+  { id: 'clay', label: 'חימר' },
 ];
 
 const NAV_LABELS: Record<string, string> = {
@@ -78,6 +86,8 @@ export const MapAutonomyPage: React.FC = () => {
     full3d,
     pipCamera,
     busy,
+    follow,
+    layers,
   } = useAutonomyStore();
   const { estop } = useTelemetryStore();
   const [mapName, setMapName] = useState('');
@@ -226,14 +236,20 @@ export const MapAutonomyPage: React.FC = () => {
                 zoom={mapZoom}
                 panX={panX}
                 panY={panY}
+                follow={follow}
                 onPan={autonomyStore.setPan}
+                onZoom={autonomyStore.setZoom}
+                onFollowChange={autonomyStore.setFollow}
                 onPick={onPick}
+                showGrid={layers.grid}
+                showLidar={layers.lidar}
+                showPath={layers.path}
                 draftWaypoints={draftWaypoints}
                 previewGoal={tool === 'goal' ? previewGoal : null}
                 pendingPose={pendingPose}
               />
             )}
-            {stageView === 'live3d' && <Live3DView enabled={connected} />}
+            {stageView === 'live3d' && <Live3DView enabled={connected} colorMode={full3d.colorMode} />}
             {stageView === 'full3d' && <Full3DView enabled={connected} {...full3d} />}
             {stageView === 'radar' && <LidarRadar points={status.scan_xy || []} rangeM={radarRange} />}
           </div>
@@ -253,7 +269,12 @@ export const MapAutonomyPage: React.FC = () => {
               )}
               {typeof status.voxels === 'number' && (
                 <span style={{ color: 'var(--sys-text-secondary)' }}>
-                  • <bdi>{status.voxels.toLocaleString()}</bdi> ווקסלים
+                  • <bdi>{status.voxels.toLocaleString()}</bdi> משולשים
+                </span>
+              )}
+              {status.refine?.state === 'running' && (
+                <span style={{ color: 'var(--sys-text-secondary)' }}>
+                  • מחדד מודל <bdi>{Math.round((status.refine.progress || 0) * 100)}%</bdi>
                 </span>
               )}
             </div>
@@ -269,8 +290,18 @@ export const MapAutonomyPage: React.FC = () => {
                 <button type="button" className="btn btn--secondary btn--icon" aria-label="הקטן" onClick={() => autonomyStore.setZoom(mapZoom / 1.3)}>
                   <Minus size={18} strokeWidth={1.75} />
                 </button>
-                <button type="button" className="btn btn--secondary btn--icon" aria-label="התאם מפה למסך" onClick={() => autonomyStore.centerOnRobot()}>
+                <button type="button" className="btn btn--secondary btn--icon" aria-label="התאם מפה למסך" title="התאם מפה למסך" onClick={() => autonomyStore.centerOnRobot()}>
                   <Crosshair size={18} strokeWidth={1.75} />
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${follow ? 'btn--primary' : 'btn--secondary'} btn--icon`}
+                  aria-label="עקוב אחרי הרובוט"
+                  title="עקוב אחרי הרובוט"
+                  aria-pressed={follow}
+                  onClick={() => autonomyStore.setFollow(!follow)}
+                >
+                  <Navigation size={18} strokeWidth={1.75} />
                 </button>
               </>
             )}
@@ -294,13 +325,27 @@ export const MapAutonomyPage: React.FC = () => {
                 <button
                   type="button"
                   className={`btn ${full3d.removeCeiling ? 'btn--primary' : 'btn--secondary'} btn--icon`}
-                  aria-label="הסר תקרה"
-                  title="הסר תקרה (מעל 1.6 מ')"
+                  aria-label="חתוך בגובה"
+                  title={`חתוך קירות וחפצים מעל ${CUT_HEIGHT} מ' (מבט לתוך החדרים)`}
                   onClick={() => autonomyStore.setFull3d({ removeCeiling: !full3d.removeCeiling })}
                 >
                   <Box size={18} strokeWidth={1.75} />
                 </button>
               </>
+            )}
+            {(stageView === 'full3d' || stageView === 'live3d') && (
+              <button
+                type="button"
+                className="btn btn--secondary btn--icon"
+                aria-label={`צביעה: ${COLOR_MODES.find((c) => c.id === full3d.colorMode)?.label}`}
+                title={`צביעה: ${COLOR_MODES.find((c) => c.id === full3d.colorMode)?.label}`}
+                onClick={() => {
+                  const i = COLOR_MODES.findIndex((c) => c.id === full3d.colorMode);
+                  autonomyStore.setFull3d({ colorMode: COLOR_MODES[(i + 1) % COLOR_MODES.length].id });
+                }}
+              >
+                <Palette size={18} strokeWidth={1.75} />
+              </button>
             )}
             {stageView === 'radar' && (
               <button type="button" className="btn btn--secondary" onClick={() => setRadarRange(radarRange === 4 ? 8 : radarRange === 8 ? 2 : 4)}>

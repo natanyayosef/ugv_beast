@@ -30,6 +30,17 @@
       i_align_depth: true            # depth in the RGB optical frame, same size as RGB
       i_subpixel: true
       i_lr_check: true
-      i_depth_preset: HIGH_DENSITY
+      # HIGH_ACCURACY drops low-confidence pixels: fewer but trustworthy points for the 3D model
+      # (the TSDF averages frames, so density is not needed; wrong depth is what smears the model)
+      i_depth_preset: HIGH_ACCURACY
+      # on-device post filters (depthai_ros_driver stereo parameters; unknown keys are ignored)
+      i_enable_speckle_filter: true
+      i_speckle_range: 50
+      i_enable_spatial_filter: true
+      i_spatial_filter_iterations: 1
+      i_spatial_filter_hole_filling_radius: 2
+      i_enable_threshold_filter: true
+      i_threshold_filter_min_range: 200     # mm
+      i_threshold_filter_max_range: 4000    # mm (the model uses <= 2.5 m, Nav2 obstacles <= 3 m)
       i_extended_disp: false
       i_publish_topic: true

@@ -2,7 +2,7 @@
 Autonomy gateway: the web backend's side of the mapping / 3D / navigation stack.
 
 The heavy work runs inside the ROS2 container in ugv_autonomy_node (ugv_cont/autonomy), which serves a
-small HTTP API on 127.0.0.1:5812. This service polls its status twice a second, proxies actions and
+small HTTP API on 127.0.0.1:5812. This service polls its status four times a second, proxies actions and
 rendered images (2D map PNG, 3D views JPEG, OAK frames) and adds the web-side safety rules:
 
   * E-Stop triggered in the UI  -> navigation / patrol is cancelled immediately.
@@ -20,7 +20,7 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 AUTONOMY_URL = os.environ.get("UGV_AUTONOMY_URL", "http://127.0.0.1:5812")
-POLL_SEC = 0.5
+POLL_SEC = 0.25  # the UI interpolates the robot between status samples
 STALE_SEC = 3.0
 
 MOTION_ACTIONS = {"goto", "follow", "nav_start", "explore"}
@@ -180,6 +180,8 @@ class AutonomyService:
                 "voxels": 0,
                 "active_map": None,
                 "waypoints": [],
+                "scene": None,
+                "plan_xy": [],
                 "errors": [self._last_error] if self._last_error else [],
             }
 
@@ -244,6 +246,11 @@ class AutonomyService:
             "active_map": st.get("active_map"),
             "map_mode": mode,
             "waypoints": st.get("waypoints", []),
+            "scene": st.get("scene"),
+            "layers_version": st.get("layers_version"),
+            "plan_xy": st.get("plan_xy", []),
+            "refine": st.get("refine"),
+            "wall_height": st.get("wall_height"),
             "topics": topics,
             "errors": st.get("errors", []),
         }
