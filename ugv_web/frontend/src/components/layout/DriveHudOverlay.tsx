@@ -10,7 +10,7 @@
 import React, { useState } from 'react';
 import { Camera, Lightbulb, Minimize2, OctagonAlert, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { apiClient } from '../../services/apiClient';
-import { wsClient } from '../../services/wsClient';
+import { TOUCH_GIMBAL_STEP, TOUCH_GIMBAL_SPEED, wsClient } from '../../services/wsClient';
 import { cameraStore, useCameraStore } from '../../stores/cameraStore';
 import { useTelemetryStore } from '../../stores/telemetryStore';
 import { uiStore, useUiStore } from '../../stores/uiStore';
@@ -172,14 +172,14 @@ export const DriveHudOverlay: React.FC<DriveHudOverlayProps> = ({ onExitHud }) =
               variant="gimbal"
               hudMode
               disabled={!wsConnected}
-              onMove={(nx, ny) => wsClient.setGimbalAngles(nx * 95, ny * 55)}
+              onMove={(nx, ny) => wsClient.setGimbalAngles(nx * 95, ny * 55, TOUCH_GIMBAL_SPEED)}
               onRelease={() => {}}
             />
           ) : (
             <DirectionalPad
               mode="gimbal"
               disabled={!wsConnected}
-              onVector={(dx, dy) => wsClient.nudgeGimbal(dx * 6, dy * 5)}
+              onVector={(dx, dy) => wsClient.nudgeGimbal(dx * TOUCH_GIMBAL_STEP.pan, dy * TOUCH_GIMBAL_STEP.tilt)}
               onCenterOrStop={() => wsClient.centerGimbal()}
             />
           )}

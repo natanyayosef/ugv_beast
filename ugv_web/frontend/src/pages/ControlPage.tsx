@@ -26,7 +26,7 @@ import {
 } from '../components/ui/CvConstants';
 import { DriveHudOverlay } from '../components/layout/DriveHudOverlay';
 import { apiClient } from '../services/apiClient';
-import { wsClient } from '../services/wsClient';
+import { TOUCH_GIMBAL_STEP, wsClient } from '../services/wsClient';
 import { cameraStore, useCameraStore } from '../stores/cameraStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { uiStore, useUiStore } from '../stores/uiStore';
@@ -444,7 +444,7 @@ export const ControlPage: React.FC = () => {
               <DirectionalPad
                 mode="gimbal"
                 disabled={!wsConnected}
-                onVector={(dx, dy) => wsClient.nudgeGimbal(dx * 6, dy * 5)}
+                onVector={(dx, dy) => wsClient.nudgeGimbal(dx * TOUCH_GIMBAL_STEP.pan, dy * TOUCH_GIMBAL_STEP.tilt)}
                 onCenterOrStop={() => wsClient.centerGimbal()}
               />
 
