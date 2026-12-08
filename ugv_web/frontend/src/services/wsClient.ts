@@ -40,8 +40,6 @@ type Listener<T> = (data: T) => void;
 
 /** Touch gimbal controls (phone): step per arrow-pad tick, in degrees. Was 6°/5° (30% slower). */
 export const TOUCH_GIMBAL_STEP = { pan: 4.2, tilt: 3.5 };
-/** Touch joystick servo speed (ST3215 steps/s, ~3000 = max). Was 0 (= max); 2000 is ~1/3 slower. */
-export const TOUCH_GIMBAL_SPEED = 2000;
 
 class RobotWsClient {
   private socket: Socket | null = null;
