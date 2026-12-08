@@ -91,7 +91,7 @@ MAX_SPIN = float(os.environ.get("UGV_MAX_SPIN", "0.5"))            # rad/s; fast
 MAX_LIDAR_RESIDUAL = float(os.environ.get("UGV_MAX_LIDAR_RESIDUAL", "0.07"))  # m, frame gate
 RGB_SYNC_SEC = 0.05                                                   # max RGB/depth stamp difference
 TF_SETTLE_SEC = 0.12                                                  # integrate frames this old (TF ready)
-WALL_HEIGHT = float(os.environ.get("UGV_WALL_HEIGHT", "2.4"))
+WALL_HEIGHT = float(os.environ.get("UGV_WALL_HEIGHT", "0.3"))  # low walls: a clear floor plan, nothing hidden
 SESSION_DIR = MAPS_DIR / ".session"
 ROS_SOURCE = "source /opt/ros/humble/setup.bash && source /root/ugv_ws/install/setup.bash"
 
@@ -1377,7 +1377,7 @@ class AutonomyNode(Node):
             if since == version:
                 return dict(head, unchanged=True)
             lj = dict(sv["layers_json"] or {})
-            lj.setdefault("wall_height", meta.get("wall_height", WALL_HEIGHT))
+            lj["wall_height"] = WALL_HEIGHT  # saved maps follow the current setting
             lj["frontiers"] = []
             return dict(head, layers=lj if sv["layers_json"] else None)
         layers = self.get_layers()

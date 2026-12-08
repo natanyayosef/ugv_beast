@@ -40,7 +40,7 @@ Nav2 ─► /cmd_vel ─► ugv_web_bridge ─► web backend safety gate (E-Sto
 
 The model is layered: the skeleton comes from the lidar, the details from the camera.
 
-- **Walls** are not reconstructed from depth. They are the vector polygons of the cleaned 2D map, extruded by the browser to `UGV_WALL_HEIGHT` (2.4 m). So they are always straight and always agree with the lidar map.
+- **Walls** are not reconstructed from depth. They are the vector polygons of the cleaned 2D map, extruded by the browser to `UGV_WALL_HEIGHT` (0.3 m: a clear floor plan that hides nothing). So they are always straight and always agree with the lidar map.
 - **Floor** depth points only paint a top-down colour texture (5 cm cells).
 - **Objects** (everything else, up to 2.2 m) are fused into a TSDF on sparse 8×8×8 blocks of 5 cm voxels. Surfaces are extracted per changed block (surface nets), and only changed blocks are sent.
 - **Wall or furniture?** A height histogram per floor cell records camera hits and free space. A lidar obstacle with free space observed above it is furniture: it gets a footprint, and its real shape comes from the TSDF.
