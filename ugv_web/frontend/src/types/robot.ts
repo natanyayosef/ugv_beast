@@ -6,6 +6,8 @@ export type SpeedMode = 'slow' | 'normal' | 'fast';
 
 export type CameraId = 'top' | 'bottom' | 'thermal';
 
+export type AiCameraSource = 'off' | 'top' | 'bottom';
+
 export type HeadLightMode = 'off' | 'auto' | 'on';
 
 export type CvMode =
@@ -102,6 +104,47 @@ export interface CameraInfo {
   };
 }
 
+export interface AiStatus {
+  ai_camera: AiCameraSource;
+  worker_connected: boolean;
+  worker_state?: 'disconnected' | 'standby' | 'loading' | 'active';
+  worker_device: string | null;
+  worker_model: string | null;
+  worker_fps: number;
+  active_stream: boolean;
+  zoom?: number;
+  thermal_connected?: boolean;
+}
+
+export interface AiDetectionItem {
+  bbox: [number, number, number, number];
+  class: string;
+  class_id: number;
+  label_he: string;
+  conf: number | null;
+  temp_c: number | null;
+  temp_max_c?: number | null;
+  source: 'rgb' | 'fused' | 'thermal_only' | string;
+}
+
+export interface AiHotspotItem {
+  bbox: [number, number, number, number];
+  temp_c: number;
+  temp_max_c: number;
+  kind: 'living' | 'fire' | string;
+}
+
+export interface AiDetectionsPayload {
+  camera: AiCameraSource;
+  ts: number;
+  frame_w: number;
+  frame_h: number;
+  fps: number;
+  thermal_available: boolean;
+  detections: AiDetectionItem[];
+  hotspots: AiHotspotItem[];
+}
+
 export interface CamerasStatus {
   zoom: 1 | 2 | 4;
   cv_mode: CvMode;
@@ -114,6 +157,7 @@ export interface CamerasStatus {
     filename: string | null;
   };
   cameras: Record<CameraId, CameraInfo>;
+  ai?: AiStatus;
 }
 
 export interface AutonomyStatus {

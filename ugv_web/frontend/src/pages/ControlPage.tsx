@@ -30,10 +30,10 @@ import { TOUCH_GIMBAL_STEP, wsClient } from '../services/wsClient';
 import { cameraStore, useCameraStore } from '../stores/cameraStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { uiStore, useUiStore } from '../stores/uiStore';
-import type { CameraId, CvMode, HeadLightMode, SpeedMode } from '../types/robot';
+import type { AiCameraSource, CameraId, CvMode, HeadLightMode, SpeedMode } from '../types/robot';
 
 export const ControlPage: React.FC = () => {
-  const { primaryCamera, mobileViewMode, status } = useCameraStore();
+  const { primaryCamera, mobileViewMode, status, aiStatus } = useCameraStore();
   const { wsConnected, telemetry, estop } = useTelemetryStore();
   const { controlInputMode, forceHudMode, pressedKeys } = useUiStore();
 
@@ -84,7 +84,12 @@ export const ControlPage: React.FC = () => {
 
   const handleCapture = async () => {
     try {
-      const targetCam = primaryCamera === 'bottom' ? 'bottom' : 'top';
+      const targetCam: CameraId =
+        primaryCamera === 'thermal' && status.cameras.thermal.connected
+          ? 'thermal'
+          : primaryCamera === 'bottom'
+          ? 'bottom'
+          : 'top';
       await apiClient.capturePhoto(targetCam);
       uiStore.addToast({
         kind: 'success',
@@ -117,6 +122,11 @@ export const ControlPage: React.FC = () => {
         message: err instanceof Error ? err.message : 'שגיאה בהקלטת וידאו',
       });
     }
+  };
+
+  const handleAiCamera = (source: AiCameraSource) => {
+    cameraStore.setOptimisticAiCamera(source);
+    wsClient.setAiCamera(source);
   };
 
   const handleZoom = (z: 1 | 2 | 4) => {
@@ -202,7 +212,10 @@ export const ControlPage: React.FC = () => {
                   <button
                     type="button"
                     className="btn btn--primary"
-                    disabled={!wsConnected || primaryCamera === 'thermal'}
+                    disabled={
+                      !wsConnected ||
+                      (primaryCamera === 'thermal' && !status.cameras.thermal.connected)
+                    }
                     onClick={handleCapture}
                   >
                     <Camera size={18} strokeWidth={1.75} />
@@ -234,6 +247,28 @@ export const ControlPage: React.FC = () => {
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <div className="segmented" role="group" aria-label="בורר מצלמת AI">
+                    {(
+                      [
+                        { id: 'off', label: 'AI כבוי' },
+                        { id: 'top', label: 'AI עליונה' },
+                        { id: 'bottom', label: 'AI תחתונה' },
+                      ] as Array<{ id: AiCameraSource; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={!wsConnected}
+                        className={`segmented__btn ${
+                          aiStatus.ai_camera === opt.id ? 'segmented__btn--active' : ''
+                        }`}
+                        onClick={() => handleAiCamera(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
                   <div className="segmented" role="group" aria-label="זום דיגיטלי">
                     {([1, 2, 4] as const).map((z) => (
                       <button
@@ -486,8 +521,35 @@ export const ControlPage: React.FC = () => {
                   </div>
 
                   <div className="field">
+                    <span className="type-caption" style={{ fontWeight: 600, color: 'var(--sys-text-secondary)' }}>
+                      זיהוי AI במחשב האישי (YOLO11s)
+                    </span>
+                    <div className="segmented segmented--full" role="group" aria-label="בחירת מצלמת AI מהירה">
+                      {(
+                        [
+                          { id: 'off', label: 'כבוי' },
+                          { id: 'top', label: 'עליונה' },
+                          { id: 'bottom', label: 'תחתונה' },
+                        ] as Array<{ id: AiCameraSource; label: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={!wsConnected}
+                          className={`segmented__btn ${
+                            aiStatus.ai_camera === opt.id ? 'segmented__btn--active' : ''
+                          }`}
+                          onClick={() => handleAiCamera(opt.id)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="field">
                     <label htmlFor="quick-cv-select" className="type-caption" style={{ fontWeight: 600, color: 'var(--sys-text-secondary)' }}>
-                      מצב ראייה ממוחשבת (CV)
+                      מצב ראייה ממוחשבת מקומי ב-Pi (CV)
                     </label>
                     <select
                       id="quick-cv-select"

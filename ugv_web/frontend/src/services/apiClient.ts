@@ -1,4 +1,5 @@
 import type {
+  AiCameraSource,
   AudioFileItem,
   CameraId,
   CamerasStatus,
@@ -49,6 +50,7 @@ export const apiClient = {
     detection_reaction?: DetectionReaction;
     motion_lock?: boolean;
     head_light?: HeadLightMode;
+    ai_camera?: AiCameraSource;
   }) =>
     requestJson<{ ok: boolean; status: CamerasStatus }>('/api/cameras/settings', {
       method: 'POST',

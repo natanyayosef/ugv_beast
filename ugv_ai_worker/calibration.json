@@ -1,0 +1,23 @@
+{
+  "robot_url": "http://192.168.4.1:5000",
+  "conf_threshold": 0.38,
+  "iou_threshold": 0.45,
+  "max_emit_hz": 20.0,
+  "thermal": {
+    "living_min_c": 28.0,
+    "living_max_c": 42.0,
+    "ambient_delta_c": 2.5,
+    "fire_min_c": 100.0,
+    "min_hotspot_pixels": 3
+  },
+  "fov_alignment": {
+    "top_hfov_deg": 62.2,
+    "top_vfov_deg": 48.8,
+    "thermal_hfov_deg": 45.0,
+    "thermal_vfov_deg": 35.0,
+    "offset_x_norm": 0.0,
+    "offset_y_norm": 0.0,
+    "flip_thermal_x": false,
+    "flip_thermal_y": false
+  }
+}

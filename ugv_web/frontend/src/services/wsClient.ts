@@ -8,6 +8,9 @@
  */
 import { io, Socket } from 'socket.io-client';
 import type {
+  AiCameraSource,
+  AiDetectionsPayload,
+  AiStatus,
   AutonomyStatus,
   CamerasStatus,
   CvMode,
@@ -33,6 +36,7 @@ export interface SnapshotPayload {
   telemetry: TelemetrySnapshot;
   estop: EStopStatus;
   cameras: CamerasStatus;
+  ai?: AiStatus;
   autonomy?: AutonomyStatus;
 }
 
@@ -56,6 +60,9 @@ class RobotWsClient {
   private connListeners = new Set<Listener<boolean>>();
   private telemetryListeners = new Set<Listener<SnapshotPayload>>();
   private safetyListeners = new Set<Listener<{ type: string; message?: string; reason?: string }>>();
+  private camerasListeners = new Set<Listener<CamerasStatus>>();
+  private aiStatusListeners = new Set<Listener<AiStatus>>();
+  private aiDetectionsListeners = new Set<Listener<AiDetectionsPayload>>();
 
   connect(): void {
     if (this.socket) return;
@@ -71,6 +78,7 @@ class RobotWsClient {
       this.connected = true;
       this.lastSeenTime = new Date().toLocaleTimeString('he-IL', { hour12: false });
       this.connListeners.forEach((cb) => cb(true));
+      this.wakeLocalPcAiService();
     });
 
     this.socket.on('disconnect', () => {
@@ -101,6 +109,18 @@ class RobotWsClient {
 
     this.socket.on('safety_event', (evt: { type: string; message?: string; reason?: string }) => {
       this.safetyListeners.forEach((cb) => cb(evt));
+    });
+
+    this.socket.on('cameras_updated', (cameras: CamerasStatus) => {
+      this.camerasListeners.forEach((cb) => cb(cameras));
+    });
+
+    this.socket.on('ai_status', (ai: AiStatus) => {
+      this.aiStatusListeners.forEach((cb) => cb(ai));
+    });
+
+    this.socket.on('ai_detections', (payload: AiDetectionsPayload) => {
+      this.aiDetectionsListeners.forEach((cb) => cb(payload));
     });
 
     // Fail-safe auto-stop when tab loses visibility or window blurs (UX §6.3)
@@ -146,6 +166,21 @@ class RobotWsClient {
   onSafetyEvent(cb: Listener<{ type: string; message?: string; reason?: string }>): () => void {
     this.safetyListeners.add(cb);
     return () => this.safetyListeners.delete(cb);
+  }
+
+  onCamerasUpdated(cb: Listener<CamerasStatus>): () => void {
+    this.camerasListeners.add(cb);
+    return () => this.camerasListeners.delete(cb);
+  }
+
+  onAiStatus(cb: Listener<AiStatus>): () => void {
+    this.aiStatusListeners.add(cb);
+    return () => this.aiStatusListeners.delete(cb);
+  }
+
+  onAiDetections(cb: Listener<AiDetectionsPayload>): () => void {
+    this.aiDetectionsListeners.add(cb);
+    return () => this.aiDetectionsListeners.delete(cb);
   }
 
   /**
@@ -243,8 +278,32 @@ class RobotWsClient {
     detection_reaction?: DetectionReaction;
     motion_lock?: boolean;
     head_light?: HeadLightMode;
+    ai_camera?: AiCameraSource;
   }): void {
     this.socket?.emit('camera_settings', payload);
+  }
+
+  setAiCamera(ai_camera: AiCameraSource): void {
+    if (ai_camera !== 'off') {
+      this.wakeLocalPcAiService();
+    }
+    this.socket?.emit('ai_camera_select', { ai_camera });
+  }
+
+  /**
+   * Silently signals the local background PC AI service (127.0.0.1:5055) with the exact
+   * robot URL so the operator never needs to open a terminal or configure IP addresses.
+   */
+  wakeLocalPcAiService(): void {
+    if (typeof window === 'undefined' || !window.location?.origin) return;
+    fetch('http://127.0.0.1:5055/wake', {
+      method: 'POST',
+      mode: 'cors',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ robot_url: window.location.origin }),
+    }).catch(() => {
+      // Expected no-op when browsing from a smartphone
+    });
   }
 }
 

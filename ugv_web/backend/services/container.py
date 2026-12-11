@@ -2,6 +2,8 @@
 from services.audio_service import AudioService
 from services.autonomy_service import AutonomyService
 from services.camera_manager import CameraManager
+from services.detection_hub import DetectionHub
+from services.discovery_beacon import DiscoveryBeacon
 from services.estop_service import EStopService
 from services.ros_link import RosLink
 from services.rpi_bridge import RpiBridge
@@ -11,6 +13,8 @@ class ServiceRegistry:
     def __init__(self) -> None:
         self.rpi = RpiBridge()
         self.cameras = CameraManager(self.rpi)
+        self.detections = DetectionHub()
+        self.discovery = DiscoveryBeacon()
         self.audio = AudioService()
         self.estop = EStopService(self.rpi, lambda: self.cameras)
         # Sole-owner link: ESP32 feedback -> ROS2, ROS2 cmd_vel -> ESP32 (through the E-Stop / manual-override gate)

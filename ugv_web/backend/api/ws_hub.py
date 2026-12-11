@@ -1,5 +1,6 @@
 """
-Unified Socket.IO real-time hub for low-latency driving, gimbal, E-Stop, and 4Hz telemetry.
+Unified Socket.IO real-time hub for low-latency driving, gimbal, E-Stop, 4Hz telemetry,
+and Offboard AI DetectionHub synchronization.
 """
 import time
 from typing import Any, Dict
@@ -8,6 +9,7 @@ from flask import request
 from flask_socketio import SocketIO, emit
 
 from services.container import registry
+from services.detection_hub import empty_detections_payload
 
 _telemetry_task_started = False
 
@@ -20,11 +22,27 @@ def register_ws_handlers(socketio: SocketIO) -> None:
 
     registry.estop.add_listener(_on_safety_event)
 
+    def _build_cameras_with_ai() -> Dict[str, Any]:
+        cam_status = registry.cameras.get_status()
+        cam_status["ai"] = registry.detections.get_status()
+        return cam_status
+
+    def _build_ai_status_packet() -> Dict[str, Any]:
+        ai_st = registry.detections.get_status()
+        ai_st["zoom"] = registry.cameras.zoom
+        ai_st["thermal_connected"] = registry.cameras.thermal.connected
+        return ai_st
+
     def _build_full_snapshot() -> Dict[str, Any]:
         return {
             "telemetry": registry.rpi.get_telemetry_snapshot(),
             "estop": registry.estop.get_status(),
-            "cameras": registry.cameras.get_status(),
+            "cameras": _build_cameras_with_ai(),
+            "ai": _build_ai_status_packet(),
+            "thermal": {
+                "connected": registry.cameras.thermal.connected,
+                "temps": registry.cameras.thermal.get_temps(),
+            },
             "autonomy": registry.autonomy.get_status(),
             "audio": registry.audio.get_status(),
             "ros": registry.ros.get_status(),
@@ -39,7 +57,12 @@ def register_ws_handlers(socketio: SocketIO) -> None:
                 payload = {
                     "telemetry": registry.rpi.get_telemetry_snapshot(),
                     "estop": registry.estop.get_status(),
-                    "cameras": registry.cameras.get_status(),
+                    "cameras": _build_cameras_with_ai(),
+                    "ai": _build_ai_status_packet(),
+                    "thermal": {
+                        "connected": registry.cameras.thermal.connected,
+                        "temps": registry.cameras.thermal.get_temps(),
+                    },
                     "ros": registry.ros.get_status(),
                 }
                 if tick % 2 == 0:  # mapping / navigation state + lidar radar at 2 Hz
@@ -55,11 +78,16 @@ def register_ws_handlers(socketio: SocketIO) -> None:
             _telemetry_task_started = True
             socketio.start_background_task(_telemetry_broadcast_loop)
         emit("snapshot", _build_full_snapshot())
+        emit("ai_status", _build_ai_status_packet())
 
     @socketio.on("disconnect")
     def handle_disconnect():
         sid = getattr(request, "sid", "")
         registry.estop.handle_client_disconnect(sid)
+        if registry.detections.handle_disconnect(sid):
+            socketio.emit("ai_status", _build_ai_status_packet())
+            socketio.emit("ai_detections", empty_detections_payload(registry.detections.ai_camera))
+            socketio.emit("cameras_updated", _build_cameras_with_ai())
 
     @socketio.on("drive")
     def handle_drive(payload: Any):
@@ -157,6 +185,57 @@ def register_ws_handlers(socketio: SocketIO) -> None:
                 registry.cameras.set_motion_lock(bool(data["motion_lock"]))
             if "head_light" in data:
                 registry.cameras.set_head_light(str(data["head_light"]))
-            socketio.emit("cameras_updated", registry.cameras.get_status())
+            if "ai_camera" in data:
+                cam = registry.detections.set_ai_camera(str(data["ai_camera"]))
+                socketio.emit("ai_detections", empty_detections_payload(cam))
+            socketio.emit("ai_status", _build_ai_status_packet())
+            socketio.emit("cameras_updated", _build_cameras_with_ai())
         except Exception as exc:
             emit("error_notice", {"message": str(exc), "ts": time.time()})
+
+    # ------------------------------------------------------------------
+    # Offboard AI DetectionHub Socket.IO events
+    # ------------------------------------------------------------------
+    @socketio.on("ai_camera_select")
+    def handle_ai_camera_select(payload: Any):
+        data = payload if isinstance(payload, dict) else {}
+        try:
+            cam = registry.detections.set_ai_camera(str(data.get("ai_camera", data.get("camera", "off"))))
+            ai_pkt = _build_ai_status_packet()
+            socketio.emit("ai_status", ai_pkt)
+            socketio.emit("ai_detections", empty_detections_payload(cam))
+            socketio.emit("cameras_updated", _build_cameras_with_ai())
+            return {"ok": True, "ai": ai_pkt}
+        except Exception as exc:
+            emit("error_notice", {"message": str(exc), "ts": time.time()})
+            return {"ok": False, "message": str(exc)}
+
+    @socketio.on("ai_worker_register")
+    def handle_ai_worker_register(payload: Any = None):
+        sid = getattr(request, "sid", "")
+        meta = payload if isinstance(payload, dict) else {}
+        registry.detections.register_worker(sid, meta)
+        ai_pkt = _build_ai_status_packet()
+        socketio.emit("ai_status", ai_pkt)
+        socketio.emit("cameras_updated", _build_cameras_with_ai())
+        return ai_pkt
+
+    @socketio.on("ai_worker_state")
+    def handle_ai_worker_state(payload: Any = None):
+        sid = getattr(request, "sid", "")
+        data = payload if isinstance(payload, dict) else {}
+        registry.detections.update_worker_state(
+            sid,
+            str(data.get("state") or "standby"),
+            device=data.get("device"),
+        )
+        ai_pkt = _build_ai_status_packet()
+        socketio.emit("ai_status", ai_pkt)
+        return ai_pkt
+
+    @socketio.on("ai_detections_push")
+    def handle_ai_detections_push(payload: Any):
+        sid = getattr(request, "sid", "")
+        clean = registry.detections.ingest_detections(sid, payload)
+        if clean is not None:
+            socketio.emit("ai_detections", clean, include_self=False)

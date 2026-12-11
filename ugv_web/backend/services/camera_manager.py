@@ -26,6 +26,7 @@ from services.oak_camera import (
     depthai_available,
     oak_usb_present,
 )
+from services.thermal_wifi_client import ThermalWifiClient
 
 OAK_IDLE_RELEASE_SEC = float(os.environ.get("UGV_OAK_IDLE_SEC", "10"))
 
@@ -165,6 +166,9 @@ class CameraManager:
         self._ros_oak_jpeg: Callable[[], Optional[bytes]] = lambda: None
 
         self.simulation_mode: bool = (os.environ.get("UGV_MOCK") == "1") or (not self.rpi.hardware_connected and os.name == "nt")
+
+        # Thermal Wi-Fi Camera receiver (Waveshare ESP32-S3 80x62 on TCP :3333; zero-CPU idle until connected)
+        self.thermal = ThermalWifiClient()
 
         self._init_top_camera()
         self._init_bottom_camera()
@@ -353,10 +357,15 @@ class CameraManager:
 
     def reconnect_camera(self, cam_id: str) -> Dict[str, Any]:
         if cam_id == "thermal":
+            is_conn = self.thermal.connected
             return {
-                "ok": False,
-                "connected": False,
-                "message": "המצלמה הטרמית שמורה לחיבור עתידי ואינה מחוברת בגרסה זו.",
+                "ok": is_conn,
+                "connected": is_conn,
+                "message": (
+                    f"המצלמה הטרמית מחוברת ({self.thermal.source})."
+                    if is_conn
+                    else (self.thermal.error or f"ממתין לחיבור מצלמה טרמית ב-Wi-Fi (TCP :{self.thermal.port}).")
+                ),
             }
         if cam_id == "top":
             self.restart_camera("top", reason="manual")
@@ -365,7 +374,11 @@ class CameraManager:
                 "connected": self.top_connected,
                 "message": "המצלמה העליונה מחוברת." if self.top_connected else (self.top_error or "המצלמה העליונה לא זמינה."),
             }
-        if cam_id == "bottom":
+        if cam_id == "thermal":
+            if not self.thermal.connected:
+                raise RuntimeError("המצלמה הטרמית אינה מחוברת כרגע.")
+            jpeg_data = self.thermal.get_latest_jpeg()
+        elif cam_id == "bottom":
             self.restart_camera("bottom", reason="manual")
             return {
                 "ok": self.bottom_connected,
@@ -752,6 +765,18 @@ class CameraManager:
                 with self._lock:
                     self._bottom_viewers = max(0, self._bottom_viewers - 1)
 
+        elif cam_id == "thermal":
+            self.thermal.add_viewer()
+            try:
+                while self.thermal.connected:
+                    frame = self.thermal.wait_for_jpeg(low_quality=low_quality, timeout=1.0)
+                    if frame:
+                        yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
+                        if low_quality:
+                            time.sleep(0.08)
+            finally:
+                self.thermal.remove_viewer()
+
     # --- Controls: Capture, Record, Zoom, CV, Head Light ---
     def capture_photo(self, cam_id: str = "top") -> Dict[str, Any]:
         ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")[:-3]
@@ -759,7 +784,11 @@ class CameraManager:
         out_path = PHOTOS_DIR / filename
 
         jpeg_data: Optional[bytes] = None
-        if cam_id == "bottom":
+        if cam_id == "thermal":
+            if not self.thermal.connected:
+                raise RuntimeError("המצלמה הטרמית אינה מחוברת כרגע.")
+            jpeg_data = self.thermal.get_latest_jpeg()
+        elif cam_id == "bottom":
             if not self.bottom_connected:
                 raise RuntimeError("המצלמה התחתונה אינה מחוברת כרגע.")
             jpeg_data = self._bottom_latest_jpeg
@@ -868,6 +897,7 @@ class CameraManager:
             self._cvf.selet_target_color(color_name)
 
     def emergency_halt_cv(self) -> None:
+        self.thermal.emergency_stop_pump()
         if self._cvf is not None:
             if hasattr(self._cvf, "mission_stop"):
                 self._cvf.mission_stop()
@@ -876,6 +906,7 @@ class CameraManager:
 
     def get_status(self) -> Dict[str, Any]:
         rec_sec = int(time.time() - self.recording_started_at) if (self.is_recording and self.recording_started_at) else 0
+        thermal_conn = self.thermal.connected
         return {
             "zoom": self.zoom,
             "cv_mode": self.cv_mode,
@@ -913,13 +944,15 @@ class CameraManager:
                 "thermal": {
                     "id": "thermal",
                     "name": "מצלמה טרמית",
-                    "connected": False,
-                    "future_placeholder": True,
-                    "fps": 0.0,
-                    "source": None,
-                    "error": "המצלמה הטרמית אינה מחוברת בגרסה זו (מוכן לחיבור עתידי).",
-                    "stream_url": None,
-                    "temps": {"min": None, "center": None, "max": None},
+                    "connected": thermal_conn,
+                    "future_placeholder": not thermal_conn,
+                    "fps": self.thermal.fps if thermal_conn else 0.0,
+                    "source": self.thermal.source,
+                    "error": None if thermal_conn else (
+                        self.thermal.error or "המצלמה הטרמית אינה מחוברת בגרסה זו (מוכן לחיבור עתידי)."
+                    ),
+                    "stream_url": "/api/cameras/thermal/stream" if thermal_conn else None,
+                    "temps": self.thermal.get_temps(),
                 },
             },
         }

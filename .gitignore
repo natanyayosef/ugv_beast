@@ -34,3 +34,5 @@ ugv_rpi/templates/videos/video*
 # Installed per machine (Windows vs Pi binaries differ) / runtime caches
 node_modules/
 ugv_web/backend/.cache/
+ugv_ai_worker/.cache/
+ugv_ai_worker/models/*.pt

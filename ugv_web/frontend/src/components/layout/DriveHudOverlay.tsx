@@ -26,7 +26,7 @@ interface DriveHudOverlayProps {
 }
 
 export const DriveHudOverlay: React.FC<DriveHudOverlayProps> = ({ onExitHud }) => {
-  const { primaryCamera } = useCameraStore();
+  const { primaryCamera, status } = useCameraStore();
   const { wsConnected, telemetry, estop } = useTelemetryStore();
   const { controlInputMode } = useUiStore();
   const [pipMode, setPipMode] = useState<'map' | 'bottom'>('map');
@@ -49,7 +49,7 @@ export const DriveHudOverlay: React.FC<DriveHudOverlayProps> = ({ onExitHud }) =
   };
 
   const handleRestartCamera = async () => {
-    if (primaryCamera === 'thermal') return;
+    if (primaryCamera === 'thermal' && !status.cameras.thermal.connected) return;
     setRestartingCam(true);
     try {
       const res = await apiClient.reconnectCamera(primaryCamera);
@@ -99,9 +99,11 @@ export const DriveHudOverlay: React.FC<DriveHudOverlayProps> = ({ onExitHud }) =
           >
             <option value="top" style={{ color: '#0F172A' }}>עליונה</option>
             <option value="bottom" style={{ color: '#0F172A' }}>תחתונה</option>
-            <option value="thermal" style={{ color: '#0F172A' }}>טרמית (עתידי)</option>
+            <option value="thermal" style={{ color: '#0F172A' }}>
+              {status.cameras.thermal.connected ? 'טרמית' : 'טרמית (מוכן)'}
+            </option>
           </select>
-          {primaryCamera !== 'thermal' && (
+          {(primaryCamera !== 'thermal' || status.cameras.thermal.connected) && (
             <button
               type="button"
               className="drive-hud__icon-btn"

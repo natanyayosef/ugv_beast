@@ -1,5 +1,11 @@
 import { useSyncExternalStore } from 'react';
-import type { CameraId, CamerasStatus } from '../types/robot';
+import type {
+  AiCameraSource,
+  AiDetectionsPayload,
+  AiStatus,
+  CameraId,
+  CamerasStatus,
+} from '../types/robot';
 
 export interface CameraStoreState {
   primaryCamera: CameraId;
@@ -7,7 +13,19 @@ export interface CameraStoreState {
   camerasLayout: 'parallel' | 'single';
   streamNonce: number;
   status: CamerasStatus;
+  aiStatus: AiStatus;
+  aiDetections: AiDetectionsPayload | null;
+  aiDetectionsReceivedAt: number;
 }
+
+const DEFAULT_AI_STATUS: AiStatus = {
+  ai_camera: 'off',
+  worker_connected: false,
+  worker_device: null,
+  worker_model: null,
+  worker_fps: 0,
+  active_stream: false,
+};
 
 const DEFAULT_STATUS: CamerasStatus = {
   zoom: 1,
@@ -49,6 +67,7 @@ const DEFAULT_STATUS: CamerasStatus = {
       temps: { min: null, center: null, max: null },
     },
   },
+  ai: DEFAULT_AI_STATUS,
 };
 
 let state: CameraStoreState = {
@@ -57,6 +76,9 @@ let state: CameraStoreState = {
   camerasLayout: 'parallel',
   streamNonce: 1,
   status: DEFAULT_STATUS,
+  aiStatus: DEFAULT_AI_STATUS,
+  aiDetections: null,
+  aiDetectionsReceivedAt: 0,
 };
 
 const listeners = new Set<() => void>();
@@ -89,7 +111,43 @@ export const cameraStore = {
     emit();
   },
   updateStatus: (status: CamerasStatus) => {
-    state = { ...state, status };
+    const nextAi = status.ai ? { ...state.aiStatus, ...status.ai } : state.aiStatus;
+    const clearDets = nextAi.ai_camera === 'off' || !nextAi.worker_connected;
+    state = {
+      ...state,
+      status,
+      aiStatus: nextAi,
+      aiDetections: clearDets ? null : state.aiDetections,
+    };
+    emit();
+  },
+  updateAiStatus: (ai: AiStatus) => {
+    const nextAi = { ...state.aiStatus, ...ai };
+    const clearDets =
+      nextAi.ai_camera === 'off' ||
+      !nextAi.worker_connected ||
+      (state.aiDetections !== null && state.aiDetections.camera !== nextAi.ai_camera);
+    state = {
+      ...state,
+      aiStatus: nextAi,
+      aiDetections: clearDets ? null : state.aiDetections,
+    };
+    emit();
+  },
+  setOptimisticAiCamera: (ai_camera: AiCameraSource) => {
+    state = {
+      ...state,
+      aiStatus: { ...state.aiStatus, ai_camera },
+      aiDetections: ai_camera === state.aiStatus.ai_camera ? state.aiDetections : null,
+    };
+    emit();
+  },
+  updateAiDetections: (payload: AiDetectionsPayload | null) => {
+    state = {
+      ...state,
+      aiDetections: payload,
+      aiDetectionsReceivedAt: payload ? performance.now() : 0,
+    };
     emit();
   },
 };

@@ -33,6 +33,9 @@ export const App: React.FC = () => {
 
     const unsubConn = wsClient.onConnectionChange((connected) => {
       telemetryStore.setWsConnected(connected, wsClient.lastSeenTime);
+      if (!connected) {
+        cameraStore.updateAiDetections(null);
+      }
     });
 
     const unsubTel = wsClient.onTelemetry((payload) => {
@@ -40,9 +43,24 @@ export const App: React.FC = () => {
       if (payload.cameras) {
         cameraStore.updateStatus(payload.cameras);
       }
+      if (payload.ai) {
+        cameraStore.updateAiStatus(payload.ai);
+      }
       if (payload.autonomy) {
         autonomyStore.updateStatus(payload.autonomy);
       }
+    });
+
+    const unsubCams = wsClient.onCamerasUpdated((cameras) => {
+      cameraStore.updateStatus(cameras);
+    });
+
+    const unsubAiStatus = wsClient.onAiStatus((ai) => {
+      cameraStore.updateAiStatus(ai);
+    });
+
+    const unsubAiDetections = wsClient.onAiDetections((detections) => {
+      cameraStore.updateAiDetections(detections);
     });
 
     const unsubSafety = wsClient.onSafetyEvent((evt) => {
@@ -62,6 +80,9 @@ export const App: React.FC = () => {
     return () => {
       unsubConn();
       unsubTel();
+      unsubCams();
+      unsubAiStatus();
+      unsubAiDetections();
       unsubSafety();
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);
     };

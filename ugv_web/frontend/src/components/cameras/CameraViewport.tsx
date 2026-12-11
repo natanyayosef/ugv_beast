@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { CameraOff, Flame, RefreshCw, Sparkles, Video } from 'lucide-react';
+import { CameraOff, Cpu, Flame, RefreshCw, Sparkles, Video } from 'lucide-react';
 import { apiClient } from '../../services/apiClient';
 import { cameraStore, useCameraStore } from '../../stores/cameraStore';
 import { useTelemetryStore } from '../../stores/telemetryStore';
 import { uiStore } from '../../stores/uiStore';
 import type { CameraId } from '../../types/robot';
 import { CV_MODES, formatDurationMmSs } from '../ui/CvConstants';
+import { AiDetectionOverlay } from './AiDetectionOverlay';
 
 interface CameraViewportProps {
   cameraId: CameraId;
@@ -22,7 +23,7 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
   shortcutHint,
   compact = false,
 }) => {
-  const { status, streamNonce } = useCameraStore();
+  const { status, streamNonce, aiStatus } = useCameraStore();
   const { telemetry, wsConnected } = useTelemetryStore();
   const [imgError, setImgError] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
@@ -35,6 +36,8 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
     status.cv_mode !== 'none'
       ? CV_MODES.find((m) => m.id === status.cv_mode)?.shortLabel || status.cv_mode
       : null;
+
+  const isAiTarget = aiStatus.ai_camera === cameraId;
 
   const handleReconnect = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -57,8 +60,8 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
     }
   };
 
-  // 1. Future-Ready Thermal Camera Slot (intentionally unconnected per current hardware scope)
-  if (cameraId === 'thermal' || cam.future_placeholder) {
+  // 1. Unconnected Thermal Camera Slot (Graceful placeholder until ESP32-S3 connects on TCP :3333)
+  if ((cameraId === 'thermal' && !cam.connected) || cam.future_placeholder) {
     return (
       <div className="camera-viewport" style={{ flexDirection: 'column', padding: '16px', gap: '12px' }}>
         {showHud && (
@@ -72,16 +75,16 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
         <Flame size={compact ? 28 : 40} strokeWidth={1.75} color="#FCA50A" />
         <div style={{ textAlign: 'center', maxInlineSize: '36ch' }}>
           <p className={compact ? 'type-caption' : 'type-subtitle'} style={{ color: '#EEF2F7', fontWeight: 600 }}>
-            מצלמה טרמית — מוכנה לחיבור עתידי
+            מצלמה טרמית — מוכנה לחיבור (TCP :3333)
           </p>
           {!compact && (
             <p className="type-caption" style={{ color: '#A7B8CF', marginBlockStart: '4px' }}>
-              חיישן החום אינו מחובר בגרסה זו. סקאלת Inferno וקריאות Min/Center/Max מוכנות להפעלה עתידית.
+              חיישן החום אינו מחובר כרגע. עם חיבור ה-ESP32-S3 ב-Wi-Fi יוצגו כאן זרם Inferno חי וקריאות טמפרטורה.
             </p>
           )}
         </div>
         <div style={{ inlineSize: compact ? '85%' : '68%', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <div className="inferno-bar" aria-label="סקאלת חום Inferno (מוכן לחיבור עתידי)" />
+          <div className="inferno-bar" aria-label="סקאלת חום Inferno" />
           <div
             style={{
               display: 'flex',
@@ -99,21 +102,28 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
     );
   }
 
-  // 2. Disconnected / Failed Camera State (Isolated Graceful Degradation — UX §6.3)
+  // 2. Live / Disconnected Camera State (Top, Bottom, or Connected Thermal)
   const isAvailable = wsConnected && cam.connected && !imgError && Boolean(cam.stream_url);
   const streamSrc = isAvailable
     ? `${cam.stream_url}?quality=${useLow ? 'low' : 'normal'}&n=${streamNonce}`
     : '';
 
+  const temps = cam.temps;
+  const fmtTemp = (v: number | null | undefined) =>
+    v === null || v === undefined ? '--' : v.toFixed(1);
+
   return (
     <div className="camera-viewport">
       {isAvailable ? (
-        <img
-          src={streamSrc}
-          alt={`זרם וידאו חי – ${cam.name}`}
-          className="camera-viewport__img"
-          onError={() => setImgError(true)}
-        />
+        <>
+          <img
+            src={streamSrc}
+            alt={`זרם וידאו חי – ${cam.name}`}
+            className="camera-viewport__img"
+            onError={() => setImgError(true)}
+          />
+          <AiDetectionOverlay cameraId={cameraId} compact={compact} />
+        </>
       ) : (
         <div
           style={{
@@ -152,10 +162,14 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
         </div>
       )}
 
-      {/* Top-Start Scrim Pill (Right in RTL): Camera Name + FPS + Zoom + CV / REC */}
+      {/* Top-Start Scrim Pill (Right in RTL): Camera Name + FPS + Zoom + AI / CV / REC */}
       {showHud && (
         <div className="hud-overlay-pill hud-overlay-pill--top-start">
-          <Video size={15} strokeWidth={1.75} color="#38BDF8" />
+          {cameraId === 'thermal' ? (
+            <Flame size={15} strokeWidth={1.75} color="#FCA50A" />
+          ) : (
+            <Video size={15} strokeWidth={1.75} color="#38BDF8" />
+          )}
           <span>
             {cam.name}
             {shortcutHint ? ` (${shortcutHint})` : ''}
@@ -164,9 +178,36 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
             <>
               <span aria-hidden="true">•</span>
               <bdi>{Math.round(cam.fps || 0)} FPS</bdi>
-              <span aria-hidden="true">•</span>
-              <bdi>x{status.zoom}</bdi>
+              {cameraId !== 'thermal' && (
+                <>
+                  <span aria-hidden="true">•</span>
+                  <bdi>x{status.zoom}</bdi>
+                </>
+              )}
             </>
+          )}
+          {isAiTarget && (
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                color:
+                  !aiStatus.worker_connected || aiStatus.worker_state === 'loading'
+                    ? '#FBBF24'
+                    : '#34D399',
+                marginInlineStart: '4px',
+              }}
+            >
+              <Cpu size={13} strokeWidth={1.75} />
+              <span>
+                {!aiStatus.worker_connected
+                  ? 'AI: מתחבר לשירות הרקע...'
+                  : aiStatus.worker_state === 'loading'
+                  ? 'AI: טוען ל-GPU...'
+                  : `AI${aiStatus.worker_fps > 0 ? ` ${Math.round(aiStatus.worker_fps)}fps` : ' פעיל'}`}
+              </span>
+            </span>
           )}
           {cvLabel && cameraId === 'top' && (
             <span
@@ -190,7 +231,29 @@ export const CameraViewport: React.FC<CameraViewportProps> = ({
         </div>
       )}
 
-      {/* Bottom-End (Left in RTL): always-available camera restart, for a frozen or stuck stream */}
+      {/* Live Thermal Temperature Readout Pill (Min / Center / Max °C + Inferno bar) */}
+      {showHud && cameraId === 'thermal' && isAvailable && (
+        <div
+          className="hud-overlay-pill"
+          style={{
+            insetBlockEnd: 'var(--ref-space-3)',
+            insetInlineStart: 'var(--ref-space-3)',
+            flexDirection: 'column',
+            alignItems: 'stretch',
+            gap: '4px',
+            minInlineSize: compact ? '150px' : '220px',
+          }}
+        >
+          <div className="inferno-bar" aria-hidden="true" />
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', fontSize: '12px' }}>
+            <bdi>Min: {fmtTemp(temps?.min)}°C</bdi>
+            {!compact && <bdi>Center: {fmtTemp(temps?.center)}°C</bdi>}
+            <bdi style={{ color: '#FCA50A' }}>Max: {fmtTemp(temps?.max)}°C</bdi>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom-End (Left in RTL): always-available camera restart */}
       {showHud && !compact && isAvailable && (
         <button
           type="button"
