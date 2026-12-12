@@ -8,8 +8,15 @@
 amcl:
   ros__parameters:
     use_sim_time: false
-    alpha1: 0.2
-    alpha2: 0.2
+    # Odometry here is rf2o only (laser odometry; the IMU reports zeros). In the screen recording
+    # "סע ליעד" (2026-12-12) the scan swung ~25-30 deg against the map within 0.1 s while the robot
+    # turned in place toward the path, and the robot arrow followed late and only in part:
+    # rf2o under-counts fast in-place turns. With alpha1 0.2 the particles spread only ~2.6 deg
+    # per 0.1 rad of odometry turn, so AMCL could not cover the missing rotation and the heading
+    # stayed wrong (scan rotated against the map, costmap obstacles in the wrong place, goal failed).
+    # alpha1 = rotation noise from rotation, alpha2 = rotation noise from translation.
+    alpha1: 0.8
+    alpha2: 0.3
     alpha3: 0.2
     alpha4: 0.2
     alpha5: 0.2
@@ -38,7 +45,9 @@ amcl:
     sigma_hit: 0.2
     tf_broadcast: true
     transform_tolerance: 1.0
-    update_min_a: 0.15
+    # Correct the heading during an in-place turn every ~5 deg of odometry turn (was ~9 deg). rf2o
+    # under-counts the turn, so the real rotation between two corrections is larger than this.
+    update_min_a: 0.08
     update_min_d: 0.1
     z_hit: 0.5
     z_max: 0.05

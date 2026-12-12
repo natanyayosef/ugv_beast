@@ -346,15 +346,20 @@ export const MapCanvas: React.FC<MapCanvasProps> = (props) => {
     if (p.pendingPose) ring(p.pendingPose.x, p.pendingPose.y, 12, '#34D399', 'rgba(52,211,153,0.3)', 3);
     for (const w of wps) ring(w.x, w.y, 10, '#FACC15', '#3A3112', 2);
 
-    // ---- lidar (robot frame -> map with the smoothed pose)
+    // ---- lidar (robot frame -> map with the pose of the SAME status message, not the smoothed one:
+    // the scan is already in the new heading while the smoothed pose still lags, so during a turn the
+    // smoothed pose drew the scan rotated against the map although the estimate was right)
     if (pose && p.showLidar !== false && st.scan_xy?.length) {
-      const c = Math.cos(pose.yaw);
-      const sn_ = Math.sin(pose.yaw);
+      const sx = st.pose.x;
+      const sy = st.pose.y;
+      const syaw = (st.pose.yaw_deg * Math.PI) / 180;
+      const c = Math.cos(syaw);
+      const sn_ = Math.sin(syaw);
       const r = Math.max(0.012, 1.4 * px);
       for (const [bx, by] of st.scan_xy) {
         const near = Math.hypot(bx, by) < 0.45;
         ctx.fillStyle = near ? col.warning : col.lidar;
-        ctx.fillRect(pose.x + c * bx - sn_ * by - r, pose.y + sn_ * bx + c * by - r, 2 * r, 2 * r);
+        ctx.fillRect(sx + c * bx - sn_ * by - r, sy + sn_ * bx + c * by - r, 2 * r, 2 * r);
       }
     }
 

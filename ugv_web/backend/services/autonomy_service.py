@@ -201,6 +201,10 @@ class AutonomyService:
         lidar_ok = _age_ok(topics, "scan", 1.0)
         odom_ok = _age_ok(topics, "odom", 1.0)
         map_ok = _age_ok(topics, "map", 15.0)
+        if mode == "localization":
+            # map_server publishes /map once (latched), so its age says nothing about AMCL. AMCL works
+            # when it gives a pose (map -> base_footprint).
+            map_ok = bool((st.get("pose") or {}).get("valid"))
         oak_ok = _age_ok(topics, "oak_rgb", 2.0)
         services = [
             {"id": "ros2", "name": "צומת אוטונומיה (ROS 2)", "status": "ok", "label": "מחובר"},
