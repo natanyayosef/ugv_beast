@@ -46,6 +46,7 @@ def register_ws_handlers(socketio: SocketIO) -> None:
             },
             "autonomy": registry.autonomy.get_status(),
             "audio": registry.audio.get_status(),
+            "sounds": registry.sounds.get_status(),
             "ros": registry.ros.get_status(),
             "voice": registry.voice.get_status(),
         }
@@ -76,6 +77,7 @@ def register_ws_handlers(socketio: SocketIO) -> None:
                         "temps": registry.cameras.thermal.get_temps(),
                     },
                     "ros": registry.ros.get_status(),
+                    "sounds": registry.sounds.get_status(),
                 }
                 if tick % 2 == 0:  # mapping / navigation state + lidar radar at 2 Hz
                     payload["autonomy"] = registry.autonomy.get_status()
@@ -172,6 +174,16 @@ def register_ws_handlers(socketio: SocketIO) -> None:
                 speed=int(data.get("speed", 0)),
                 acc=int(data.get("acc", 128)),
             )
+
+    @socketio.on("horn")
+    def handle_horn(payload: Any = None):
+        data = payload if isinstance(payload, dict) else {}
+        socketio.emit("sounds", registry.sounds.set_horn(bool(data.get("on", False))))
+
+    @socketio.on("reverse_beep")
+    def handle_reverse_beep(payload: Any = None):
+        data = payload if isinstance(payload, dict) else {}
+        socketio.emit("sounds", registry.sounds.set_reverse_beep(bool(data.get("enabled", True))))
 
     @socketio.on("lights")
     def handle_lights(payload: Any):

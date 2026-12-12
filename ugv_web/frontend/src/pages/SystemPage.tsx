@@ -615,7 +615,7 @@ export const SystemPage: React.FC = () => {
                 <p className="type-caption">• <bdi>I / J / K / L</bdi> ו-<bdi>0</bdi>: הזזת גימבל מצלמה ומרכוז</p>
                 <p className="type-caption">• <bdi>Space</bdi>: עצירת חירום מיידית (E-Stop) מכל מסך</p>
                 <p className="type-caption">• <bdi>1 / 2 / 3</bdi>: החלפת מצלמה ראשית (עליונה / תחתונה / טרמית)</p>
-                <p className="type-caption">• <bdi>C</bdi>: צילום תמונת סטילס • <bdi>R</bdi>: התחלה/עצירת הקלטת וידאו</p>
+                <p className="type-caption">• <bdi>C</bdi>: צילום תמונת סטילס • <bdi>R</bdi>: התחלה/עצירת הקלטת וידאו • <bdi>H</bdi> (לחיצה ממושכת): צופר</p>
               </div>
 
               <div className="prose-measure" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>

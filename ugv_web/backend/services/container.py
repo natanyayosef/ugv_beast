@@ -8,6 +8,7 @@ from services.estop_service import EStopService
 from services.ros_link import RosLink
 from services.ros_launcher import RosLauncher
 from services.rpi_bridge import RpiBridge
+from services.vehicle_sounds import VehicleSounds
 from services.voice_hub import VoiceHub
 
 
@@ -18,6 +19,9 @@ class ServiceRegistry:
         self.detections = DetectionHub()
         self.discovery = DiscoveryBeacon()
         self.audio = AudioService()
+        # Horn + reverse beep on the robot speaker; the bridge reports every motion command / stop
+        self.sounds = VehicleSounds(self.audio)
+        self.rpi.add_motion_listener(self.sounds.on_motion)
         self.estop = EStopService(self.rpi, lambda: self.cameras)
         # Sole-owner link: ESP32 feedback -> ROS2, ROS2 cmd_vel -> ESP32 (through the E-Stop / manual-override gate)
         self.ros = RosLink(self.rpi, self.estop)

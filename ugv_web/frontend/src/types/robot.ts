@@ -289,6 +289,14 @@ export interface ToastItem {
   actionRoute?: RouteId;
 }
 
+/** Horn + reverse beep on the robot speaker (backend services/vehicle_sounds.py) */
+export interface SoundsStatus {
+  available: boolean;
+  horn: boolean;
+  reversing: boolean;
+  reverse_beep: boolean;
+}
+
 /** English voice assistant (spec: ugv_ai_worker/VOICE_COMMANDS.md) */
 export type VoiceWorkerState = 'off' | 'loading' | 'ready' | 'listening' | 'thinking' | 'speaking' | 'error';
 

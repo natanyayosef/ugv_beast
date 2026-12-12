@@ -17,6 +17,7 @@ import type {
   DetectionReaction,
   EStopStatus,
   HeadLightMode,
+  SoundsStatus,
   SpeedMode,
   TelemetrySnapshot,
   VoiceReply,
@@ -41,6 +42,7 @@ export interface SnapshotPayload {
   ai?: AiStatus;
   autonomy?: AutonomyStatus;
   voice?: VoiceStatus;
+  sounds?: SoundsStatus;
 }
 
 type Listener<T> = (data: T) => void;
@@ -85,6 +87,8 @@ class RobotWsClient {
   private aiDetectionsListeners = new Set<Listener<AiDetectionsPayload>>();
   private voiceStatusListeners = new Set<Listener<VoiceStatus>>();
   private voiceReplyListeners = new Set<Listener<VoiceReply>>();
+  private soundsListeners = new Set<Listener<SoundsStatus>>();
+  private hornHeld = false;
 
   connect(): void {
     if (this.socket) return;
@@ -153,6 +157,10 @@ class RobotWsClient {
       this.voiceReplyListeners.forEach((cb) => cb(reply));
     });
 
+    this.socket.on('sounds', (status: SoundsStatus) => {
+      this.soundsListeners.forEach((cb) => cb(status));
+    });
+
     // Fail-safe auto-stop when tab loses visibility or window blurs (UX §6.3)
     if (typeof window !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
@@ -161,6 +169,7 @@ class RobotWsClient {
             this.wasDrivingBeforeBlur = true;
           }
           this.sendImmediateStop();
+          this.releaseHorn();
         } else if (this.wasDrivingBeforeBlur) {
           this.wasDrivingBeforeBlur = false;
           this.safetyListeners.forEach((cb) =>
@@ -170,6 +179,7 @@ class RobotWsClient {
       });
 
       window.addEventListener('blur', () => {
+        this.releaseHorn();
         if (Math.abs(this.activeVx) > 0.01 || Math.abs(this.activeOmega) > 0.01) {
           this.sendImmediateStop();
         }
@@ -211,6 +221,11 @@ class RobotWsClient {
   onAiDetections(cb: Listener<AiDetectionsPayload>): () => void {
     this.aiDetectionsListeners.add(cb);
     return () => this.aiDetectionsListeners.delete(cb);
+  }
+
+  onSounds(cb: Listener<SoundsStatus>): () => void {
+    this.soundsListeners.add(cb);
+    return () => this.soundsListeners.delete(cb);
   }
 
   onVoiceStatus(cb: Listener<VoiceStatus>): () => void {
@@ -335,6 +350,23 @@ class RobotWsClient {
 
   centerGimbal(): void {
     this.socket?.emit('gimbal', { action: 'center' });
+  }
+
+  /** Horn on the robot speaker while held: on at press, off at release (the robot keeps a tap ~0.3 s
+   * and stops by itself after 5 s if the release is lost). */
+  setHorn(on: boolean): void {
+    this.hornHeld = on;
+    this.socket?.emit('horn', { on });
+  }
+
+  /** Releases a held horn (button or H key) when the tab loses focus: the release event never comes then. */
+  private releaseHorn(): void {
+    if (this.hornHeld) this.setHorn(false);
+  }
+
+  /** Reverse beep while driving backward (manual and Nav2). Saved on the robot. */
+  setReverseBeep(enabled: boolean): void {
+    this.socket?.emit('reverse_beep', { enabled });
   }
 
   setLights(payload: { base_on?: boolean; base_pwm?: number; head_light?: HeadLightMode }): void {

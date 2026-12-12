@@ -53,7 +53,12 @@ export const App: React.FC = () => {
       if (payload.voice) {
         voiceStore.update(payload.voice);
       }
+      if (payload.sounds) {
+        telemetryStore.setSounds(payload.sounds);
+      }
     });
+
+    const unsubSounds = wsClient.onSounds((sounds) => telemetryStore.setSounds(sounds));
 
     const unsubCams = wsClient.onCamerasUpdated((cameras) => {
       cameraStore.updateStatus(cameras);
@@ -98,6 +103,7 @@ export const App: React.FC = () => {
     return () => {
       unsubConn();
       unsubTel();
+      unsubSounds();
       unsubCams();
       unsubAiStatus();
       unsubAiDetections();

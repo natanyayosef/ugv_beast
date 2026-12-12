@@ -28,6 +28,7 @@ import { DriveHudOverlay } from '../components/layout/DriveHudOverlay';
 import { apiClient } from '../services/apiClient';
 import { TOUCH_GIMBAL_STEP, wsClient } from '../services/wsClient';
 import { TurnScaleSlider } from '../components/controls/TurnScaleSlider';
+import { HornControls } from '../components/controls/HornControls';
 import { cameraStore, useCameraStore } from '../stores/cameraStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { uiStore, useUiStore } from '../stores/uiStore';
@@ -523,6 +524,8 @@ export const ControlPage: React.FC = () => {
                       <span>{telemetry.lights.base_on ? 'דולקת' : 'כבויה'}</span>
                     </button>
                   </div>
+
+                  <HornControls />
 
                   <div className="field">
                     <span className="type-caption" style={{ fontWeight: 600, color: 'var(--sys-text-secondary)' }}>

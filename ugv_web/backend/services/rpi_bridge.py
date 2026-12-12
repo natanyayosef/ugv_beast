@@ -117,6 +117,8 @@ class RpiBridge:
 
         self.serial_log: Deque[Dict[str, Any]] = collections.deque(maxlen=60)
         self._feedback_listeners: List[Callable[[Dict[str, Any]], None]] = []
+        # called with True for a motion command that drives backward, False for any other motion / stop
+        self._motion_listeners: List[Callable[[bool], None]] = []
         self._connect_serial()
 
         # Start background workers
@@ -200,6 +202,9 @@ class RpiBridge:
     def send_command(self, data: Dict[str, Any], log_it: bool = False) -> None:
         if log_it:
             self._append_log("TX", data)
+        reversing = self._is_reverse_command(data)
+        if reversing is not None:
+            self._notify_motion(reversing)
         try:
             self._cmd_queue.put_nowait(data)
         except queue.Full:
@@ -211,6 +216,7 @@ class RpiBridge:
 
     def send_immediate_stop(self) -> None:
         """Flushes queued motion commands and writes immediate zero-velocity directly."""
+        self._notify_motion(False)
         while not self._cmd_queue.empty():
             try:
                 self._cmd_queue.get_nowait()
@@ -456,6 +462,30 @@ class RpiBridge:
             except Exception as exc:
                 self._append_log("ERR", f"שגיאת קריאה מסריאל: {exc}")
                 time.sleep(0.5)
+
+    def add_motion_listener(self, cb: Callable[[bool], None]) -> None:
+        """Registers a callback for every motion command / stop (True = driving backward), e.g. the reverse beep."""
+        self._motion_listeners.append(cb)
+
+    @staticmethod
+    def _is_reverse_command(data: Dict[str, Any]) -> Optional[bool]:
+        """True/False for a motion command (T:13 X/Z from ROS, or wheel speeds L/R), None for anything else.
+        An in-place turn is not reversing: the mean of the two wheels decides."""
+        try:
+            if data.get("T") == 13 and "X" in data:
+                return float(data["X"]) < -0.01
+            if "L" in data and "R" in data:
+                return (float(data["L"]) + float(data["R"])) / 2.0 < -0.02
+        except (TypeError, ValueError):
+            return None
+        return None
+
+    def _notify_motion(self, reversing: bool) -> None:
+        for cb in self._motion_listeners:
+            try:
+                cb(reversing)
+            except Exception:
+                pass
 
     def add_feedback_listener(self, cb: Callable[[Dict[str, Any]], None]) -> None:
         """Registers a callback for every parsed ESP32 JSON message (e.g. RosLink forwarding to ROS2)."""

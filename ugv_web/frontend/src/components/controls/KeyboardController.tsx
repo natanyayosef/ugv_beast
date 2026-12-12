@@ -6,6 +6,7 @@
  * - 1 / 2 / 3: Select primary camera (Top / Bottom / Thermal)
  * - C: Capture photo with instant Toast
  * - R: Toggle video recording
+ * - H (hold): Horn on the robot speaker
  */
 import React, { useEffect, useRef } from 'react';
 import { apiClient } from '../../services/apiClient';
@@ -107,6 +108,16 @@ export const KeyboardController: React.FC = () => {
         return;
       }
 
+      // Horn: H held = honk (key repeat ignored, released on keyup)
+      if (e.code === 'KeyH') {
+        e.preventDefault();
+        if (!e.repeat) {
+          uiStore.setKeyPressed(e.code, true);
+          wsClient.setHorn(true);
+        }
+        return;
+      }
+
       if (e.repeat) return;
 
       // Primary camera switching: 1 / 2 / 3
@@ -166,6 +177,7 @@ export const KeyboardController: React.FC = () => {
 
     const onKeyUp = (e: KeyboardEvent) => {
       uiStore.setKeyPressed(e.code, false);
+      if (e.code === 'KeyH') wsClient.setHorn(false);
       if (driveKeys.current.has(e.code)) {
         driveKeys.current.delete(e.code);
         recomputeDrive();

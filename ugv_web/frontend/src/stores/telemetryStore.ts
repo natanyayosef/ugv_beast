@@ -1,11 +1,12 @@
 import { useSyncExternalStore } from 'react';
-import type { EStopStatus, TelemetrySnapshot } from '../types/robot';
+import type { EStopStatus, SoundsStatus, TelemetrySnapshot } from '../types/robot';
 
 export interface TelemetryState {
   wsConnected: boolean;
   lastSeenTime: string | null;
   telemetry: TelemetrySnapshot;
   estop: EStopStatus;
+  sounds: SoundsStatus;
 }
 
 const DEFAULT_TELEMETRY: TelemetrySnapshot = {
@@ -36,6 +37,7 @@ let state: TelemetryState = {
   lastSeenTime: null,
   telemetry: DEFAULT_TELEMETRY,
   estop: { estop_active: false, reason: null, timestamp: null },
+  sounds: { available: false, horn: false, reversing: false, reverse_beep: true },
 };
 
 const listeners = new Set<() => void>();
@@ -63,6 +65,10 @@ export const telemetryStore = {
       telemetry,
       estop,
     };
+    emit();
+  },
+  setSounds: (sounds: SoundsStatus) => {
+    state = { ...state, sounds };
     emit();
   },
   setEStop: (estop: EStopStatus) => {
