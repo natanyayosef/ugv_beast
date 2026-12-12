@@ -1175,3 +1175,38 @@ h1, h2, h3, h4, p {
     animation: none;
   }
 }
+
+/* Voice assistant: microphone is recording (top bar) */
+.voice-rec-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--sys-danger);
+  flex-shrink: 0;
+  animation: voice-rec-blink 1s ease-in-out infinite;
+}
+.btn--voice-listening {
+  background: var(--sys-danger);
+  color: #fff;
+  border-color: var(--sys-danger);
+  animation: voice-rec-ring 1.2s ease-out infinite;
+}
+@keyframes voice-rec-blink {
+  50% {
+    opacity: 0.25;
+  }
+}
+@keyframes voice-rec-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(248, 113, 113, 0.65);
+  }
+  100% {
+    box-shadow: 0 0 0 10px rgba(248, 113, 113, 0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-rec-dot,
+  .btn--voice-listening {
+    animation: none;
+  }
+}

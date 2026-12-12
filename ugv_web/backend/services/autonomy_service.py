@@ -99,6 +99,27 @@ class AutonomyService:
                 return None
             return self._remote
 
+    def lidar_scan(self) -> Optional[Tuple[List[List[float]], float]]:
+        """Latest lidar points in the robot frame (x forward, y left, metres) and their age in seconds,
+        or None while ROS / the lidar is not running."""
+        with self._lock:
+            st, ts = self._remote, self._remote_ts
+        if st is None:
+            return None
+        scan_age = (st.get("topics") or {}).get("scan")
+        if scan_age is None:
+            return None
+        return list(st.get("scan_xy") or []), float(scan_age) + (time.time() - ts)
+
+    def heading_deg(self, max_age: float = 0.6) -> Optional[float]:
+        """Robot heading in the map frame (degrees, counter-clockwise positive) when ROS has a fresh, valid pose."""
+        with self._lock:
+            st, ts = self._remote, self._remote_ts
+        if st is None or time.time() - ts > max_age:
+            return None
+        pose = st.get("pose") or {}
+        return float(pose["yaw_deg"]) if pose.get("valid") and "yaw_deg" in pose else None
+
     # ------------------------------------------------------------------ safety
     def _on_safety_event(self, evt: Dict[str, Any]) -> None:
         if evt.get("type") == "estop_triggered" and self.connected:

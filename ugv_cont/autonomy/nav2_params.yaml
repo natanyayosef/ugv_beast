@@ -84,66 +84,41 @@ controller_server:
     controller_plugins: ["FollowPath"]
     progress_checker:
       plugin: "nav2_controller::SimpleProgressChecker"
-      required_movement_radius: 0.3
-      movement_time_allowance: 15.0
+      required_movement_radius: 0.20
+      movement_time_allowance: 6.0
     general_goal_checker:
       stateful: true
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.2
-      yaw_goal_tolerance: 0.35
-    # Turn in place toward the path first (skid-steer friendly), then follow it with DWB.
-    # Tuned 2026-12-12 against overshoot: the robot spun past the path heading and turned back.
-    # The command -> motion chain (10 Hz control, rf2o at 10 Hz, UDP + ESP32) lags ~0.3 s, so the
-    # turn rate is lowered, the shim lets go a bit before alignment, and acceleration limits use the
-    # last command (closed_loop false) instead of the noisy measured turn rate.
+      xy_goal_tolerance: 0.22
+      yaw_goal_tolerance: 0.45
+    # RegulatedPurePursuit drives smoothly along curved paths instead of stopping to spin before every
+    # small angle change, avoids DWB's OscillationCritic lockups (trans_stopped_velocity > max_vel_x)
+    # and eliminates 10x15 trajectory-sampling CPU spikes on the Raspberry Pi 5.
+    # Only turns in place when the path starts > ~49 deg (0.85 rad) off heading, at a gentle rate that
+    # ros_link.py scales down for the tracked ESP32 base.
     FollowPath:
-      plugin: "nav2_rotation_shim_controller::RotationShimController"
-      primary_controller: "dwb_core::DWBLocalPlanner"
-      angular_dist_threshold: 0.6
-      angular_disengage_threshold: 0.25
-      forward_sampling_distance: 0.5
-      rotate_to_heading_angular_vel: 0.5
-      max_angular_accel: 1.2
-      closed_loop: false
-      simulate_ahead_time: 1.0
-      debug_trajectory_details: false
-      min_vel_x: 0.0
-      min_vel_y: 0.0
-      max_vel_x: 0.22
-      max_vel_y: 0.0
-      max_vel_theta: 0.6
-      min_speed_xy: 0.0
-      max_speed_xy: 0.22
-      min_speed_theta: 0.0
-      acc_lim_x: 1.0
-      acc_lim_y: 0.0
-      acc_lim_theta: 1.2
-      decel_lim_x: -1.0
-      decel_lim_y: 0.0
-      decel_lim_theta: -1.2
-      # fewer samples: with 15 x 25 the Pi missed the 10 Hz control rate (677 warnings in one session)
-      vx_samples: 10
-      vy_samples: 1
-      vtheta_samples: 15
-      sim_time: 1.2
-      linear_granularity: 0.05
-      angular_granularity: 0.025
-      transform_tolerance: 0.3
-      xy_goal_tolerance: 0.2
-      trans_stopped_velocity: 0.25
-      short_circuit_trajectory_evaluation: true
-      stateful: true
-      critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
-      BaseObstacle.scale: 0.02
-      PathAlign.scale: 32.0
-      PathAlign.forward_point_distance: 0.1
-      GoalAlign.scale: 24.0
-      GoalAlign.forward_point_distance: 0.1
-      PathDist.scale: 32.0
-      GoalDist.scale: 24.0
-      RotateToGoal.scale: 32.0
-      RotateToGoal.slowing_factor: 5.0
-      RotateToGoal.lookahead_time: -1.0
+      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      desired_linear_vel: 0.18
+      lookahead_dist: 0.45
+      min_lookahead_dist: 0.25
+      max_lookahead_dist: 0.70
+      lookahead_time: 1.5
+      rotate_to_heading_angular_vel: 0.42
+      transform_tolerance: 0.5
+      use_velocity_scaled_lookahead_dist: false
+      min_approach_linear_velocity: 0.10
+      approach_velocity_scaling_dist: 0.40
+      use_collision_detection: true
+      max_allowed_time_to_collision_up_to_carrot: 1.0
+      use_regulated_linear_velocity_scaling: true
+      use_cost_regulated_linear_velocity_scaling: true
+      regulated_linear_scaling_min_radius: 0.60
+      regulated_linear_scaling_min_speed: 0.10
+      use_rotate_to_heading: true
+      allow_reversing: false
+      rotate_to_heading_min_angle: 0.85
+      max_angular_accel: 1.0
+      max_robot_pose_search_dist: 10.0
 
 local_costmap:
   local_costmap:
@@ -157,14 +132,10 @@ local_costmap:
       width: 4
       height: 4
       resolution: 0.05
-      # UGV Beast body is ~0.26 x 0.22 m; polygon footprint with ~2 cm margin
-      footprint: "[[0.15, 0.13], [0.15, -0.13], [-0.15, -0.13], [-0.15, 0.13]]"
-      # Lidar and depth camera are in SEPARATE layers. In one 2D ObstacleLayer every lidar beam clears
-      # the cells it passes over, and the lidar (17.7 cm high) passes over chair bases, casters and low
-      # boxes that only the camera sees. So those obstacles existed only while the camera faced them:
-      # the robot turned toward its path, saw a chair base, the plan jumped elsewhere, the robot turned
-      # away, the lidar erased the chair, the old plan came back (screen recording 2026-12-12).
-      # In its own layer, a camera obstacle stays until the camera itself sees the spot free.
+      # UGV Beast body is ~0.26 x 0.22 m; polygon footprint with ~1 cm margin
+      footprint: "[[0.14, 0.12], [0.14, -0.12], [-0.14, -0.12], [-0.14, 0.12]]"
+      # Lidar and spin-gated OAK depth camera are kept in separate local layers so low obstacles
+      # (chair bases, bags) under the 17.7 cm lidar plane are still avoided locally.
       plugins: ["obstacle_layer", "camera_layer", "inflation_layer"]
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
@@ -181,8 +152,7 @@ local_costmap:
           raytrace_min_range: 0.0
           obstacle_max_range: 5.0
           obstacle_min_range: 0.0
-      # OAK-D Lite depth (published by ugv_autonomy_node): sees obstacles above/below the lidar plane
-      # (table tops, chair bases, low boxes) in the ~70 deg front field of view, from ~0.35 m out.
+      # OAK-D Lite depth (published by ugv_autonomy_node only when not spinning fast).
       camera_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
@@ -195,16 +165,16 @@ local_costmap:
           max_obstacle_height: 0.45
           clearing: true
           marking: true
-          raytrace_max_range: 3.0
+          raytrace_max_range: 2.5
           raytrace_min_range: 0.2
-          obstacle_max_range: 2.5
-          obstacle_min_range: 0.2
+          obstacle_max_range: 1.8
+          obstacle_min_range: 0.22
           observation_persistence: 0.0
           expected_update_rate: 0.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.35
+        cost_scaling_factor: 6.0
+        inflation_radius: 0.25
       always_send_full_costmap: true
 
 global_costmap:
@@ -215,33 +185,21 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: base_footprint
-      footprint: "[[0.15, 0.13], [0.15, -0.13], [-0.15, -0.13], [-0.15, 0.13]]"
+      footprint: "[[0.14, 0.12], [0.14, -0.12], [-0.14, -0.12], [-0.14, 0.12]]"
       resolution: 0.05
       track_unknown_space: true
-      # Lidar and camera in separate layers, for the reason given at local_costmap.
-      plugins: ["static_layer", "obstacle_layer", "camera_layer", "inflation_layer"]
+      # Global planning uses the SLAM/static map + 360-deg lidar (which clears all directions on every
+      # scan). Keeping the narrow-FOV camera_layer out of global_costmap stops persistent ghost bubbles
+      # on open floor from making the global path jump left/right every second; local_costmap still
+      # avoids low camera-only obstacles.
+      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: true
-      camera_layer:
-        plugin: "nav2_costmap_2d::ObstacleLayer"
-        enabled: true
-        footprint_clearing_enabled: true
-        observation_sources: oak
-        oak:
-          topic: /oak/obstacle_points
-          data_type: "PointCloud2"
-          min_obstacle_height: 0.06
-          max_obstacle_height: 0.45
-          clearing: true
-          marking: true
-          obstacle_max_range: 2.5
-          obstacle_min_range: 0.2
-          raytrace_max_range: 3.0
-          raytrace_min_range: 0.2
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
+        footprint_clearing_enabled: true
         observation_sources: scan
         scan:
           topic: /scan
@@ -255,14 +213,14 @@ global_costmap:
           obstacle_min_range: 0.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.35
+        cost_scaling_factor: 6.0
+        inflation_radius: 0.25
       always_send_full_costmap: true
 
 planner_server:
   ros__parameters:
     use_sim_time: false
-    expected_planner_frequency: 5.0
+    expected_planner_frequency: 2.0
     planner_plugins: ["GridBased"]
     GridBased:
       plugin: "nav2_navfn_planner/NavfnPlanner"
@@ -297,11 +255,11 @@ behavior_server:
       plugin: "nav2_behaviors/Wait"
     global_frame: odom
     robot_base_frame: base_footprint
-    transform_tolerance: 0.2
-    simulate_ahead_time: 2.0
-    max_rotational_vel: 0.6
-    min_rotational_vel: 0.3
-    rotational_acc_lim: 2.0
+    transform_tolerance: 0.3
+    simulate_ahead_time: 1.5
+    max_rotational_vel: 0.45
+    min_rotational_vel: 0.25
+    rotational_acc_lim: 1.0
 
 waypoint_follower:
   ros__parameters:
@@ -320,9 +278,9 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: false
     feedback: "OPEN_LOOP"
-    max_velocity: [0.22, 0.0, 0.6]
-    min_velocity: [-0.22, 0.0, -0.6]
-    max_accel: [1.0, 0.0, 1.2]
+    max_velocity: [0.20, 0.0, 0.45]
+    min_velocity: [-0.18, 0.0, -0.45]
+    max_accel: [0.8, 0.0, 1.0]
     max_decel: [-1.0, 0.0, -1.2]
     odom_topic: "odom"
     odom_duration: 0.1

@@ -25,24 +25,42 @@ from typing import Any, Dict, Optional
 
 FEEDBACK_PORT = int(os.environ.get("UGV_ROS_FEEDBACK_PORT", "5810"))
 CMD_PORT = int(os.environ.get("UGV_ROS_CMD_PORT", "5811"))
-MAX_LINEAR = float(os.environ.get("UGV_ROS_MAX_LINEAR", "0.5"))     # m/s
-MAX_ANGULAR = float(os.environ.get("UGV_ROS_MAX_ANGULAR", "2.0"))   # rad/s
-MIN_TURN_IN_PLACE = 0.2   # rad/s; the base can't turn slower in place (same rule as ugv_driver.py)
-CMD_TIMEOUT_SEC = 0.5     # Nav2 publishes cmd_vel continuously (~10-20 Hz)
+MAX_LINEAR = float(os.environ.get("UGV_ROS_MAX_LINEAR", "0.5"))         # m/s
+MIN_LINEAR = float(os.environ.get("UGV_ROS_MIN_LINEAR", "0.10"))        # m/s; rubber tracks stall below ~0.10
+LINEAR_DEADBAND = 0.015                                                 # m/s; below this treat as pure turn / stop
+MAX_ANGULAR = float(os.environ.get("UGV_ROS_MAX_ANGULAR", "1.2"))       # rad/s (ROS input clamp)
+# Calibration: ESP32 T:13 with Z=0.5 spins the tracked base ~2.5x faster than 0.5 rad/s, causing rf2o
+# (10 Hz, dead IMU) to lose yaw and overshoot. Scaling by ~0.42 matches ~20-25% manual turn power.
+ANGULAR_SCALE = float(os.environ.get("UGV_ROS_ANGULAR_SCALE", "0.42"))  # ESP32 Z per requested rad/s
+MAX_ESP32_Z = float(os.environ.get("UGV_ROS_MAX_ESP32_Z", "0.35"))      # hard cap on ESP32 Z turn power
+MIN_TURN_IN_PLACE = float(os.environ.get("UGV_ROS_MIN_TURN", "0.18"))   # ESP32 Z floor to overcome track friction
+CMD_TIMEOUT_SEC = 0.5     # Nav2 / autonomy publish cmd_vel continuously (~10-20 Hz)
 HEARTBEAT_TIMEOUT_SEC = 2.0
 MANUAL_OVERRIDE_SEC = 1.0
 
 
 def cmd_vel_to_esp32(linear_x: float, angular_z: float) -> Dict[str, Any]:
-    """ROS Twist -> ESP32 'T:13' ROS-velocity command, clamped and with the in-place turn minimum."""
-    x = max(-MAX_LINEAR, min(MAX_LINEAR, float(linear_x)))
-    z = max(-MAX_ANGULAR, min(MAX_ANGULAR, float(angular_z)))
-    if abs(x) < 1e-4:
+    """ROS Twist (m/s, rad/s) -> calibrated ESP32 'T:13' velocity command with track friction floors."""
+    raw_x = max(-MAX_LINEAR, min(MAX_LINEAR, float(linear_x)))
+    raw_z = max(-MAX_ANGULAR, min(MAX_ANGULAR, float(angular_z)))
+    z = max(-MAX_ESP32_Z, min(MAX_ESP32_Z, raw_z * ANGULAR_SCALE))
+
+    if abs(raw_x) < LINEAR_DEADBAND:
         x = 0.0
-        if 0 < z < MIN_TURN_IN_PLACE:
-            z = MIN_TURN_IN_PLACE
-        elif -MIN_TURN_IN_PLACE < z < 0:
-            z = -MIN_TURN_IN_PLACE
+        if abs(raw_z) >= 1e-3:
+            if 0.0 <= z < MIN_TURN_IN_PLACE:
+                z = MIN_TURN_IN_PLACE
+            elif -MIN_TURN_IN_PLACE < z < 0.0:
+                z = -MIN_TURN_IN_PLACE
+        else:
+            z = 0.0
+    else:
+        if 0.0 < raw_x < MIN_LINEAR:
+            x = MIN_LINEAR
+        elif -MIN_LINEAR < raw_x < 0.0:
+            x = -MIN_LINEAR
+        else:
+            x = raw_x
     return {"T": 13, "X": round(x, 4), "Z": round(z, 4)}
 
 

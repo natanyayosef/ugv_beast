@@ -81,18 +81,35 @@ TOOLS_PROMPT = """You control a small ground robot by choosing ONE tool for the 
 Answer with ONE JSON object only, no other text.
 
 Tools:
+- {"tool": "drive", "args": {"direction": "forward"|"backward", "speed": "slow"|"normal"|"fast"|null, "meters": <number>|null}}  move the robot itself forward or in reverse; speed null unless the operator says how fast; meters null unless a distance is said
+- {"tool": "turn", "args": {"direction": "left"|"right", "degrees": <5-360, default 90>}}  turn the robot itself in place
+- {"tool": "change_speed", "args": {"change": "faster"|"slower"}}  speed up / slow down the driving
 - {"tool": "start_exploration", "args": {"minutes": <1-120, default 5>}}  explore / map the area by itself
 - {"tool": "go_home", "args": {}}  drive back to the start point / base
 - {"tool": "set_lights", "args": {"target": "base"|"head"|"both", "state": "on"|"off"}}  default target "both"
 - {"tool": "take_photo", "args": {"camera": "top"|"bottom"}}  default camera "top" (the front/main camera)
-- {"tool": "move_camera", "args": {"direction": "left"|"right"|"up"|"down"|"center", "amount": "small"|"normal"|"large"}}  turn / tilt the camera; default amount "normal"
+- {"tool": "move_camera", "args": {"direction": "left"|"right"|"up"|"down"|"center", "amount": "small"|"normal"|"large"}}  turn / tilt only the CAMERA (look, aim, point the camera); default amount "normal"
 - {"tool": "get_status", "args": {"topic": "battery"|"detections"|"activity"}}  battery level / what it sees / what it is doing
 - {"tool": "clarify", "args": {"question": "<short question>"}}  the request is unclear or missing something essential
 - {"tool": "unsupported", "args": {}}  anything else (the robot cannot do it)
 
 Examples:
+"drive forward slowly" -> {"tool": "drive", "args": {"direction": "forward", "speed": "slow", "meters": null}}
+"go ahead" -> {"tool": "drive", "args": {"direction": "forward", "speed": null, "meters": null}}
+"move forward two meters" -> {"tool": "drive", "args": {"direction": "forward", "speed": null, "meters": 2}}
+"move back fifty centimeters" -> {"tool": "drive", "args": {"direction": "backward", "speed": null, "meters": 0.5}}
+"keep going" -> {"tool": "drive", "args": {"direction": "forward", "speed": null, "meters": null}}
+"back up a little" -> {"tool": "drive", "args": {"direction": "backward", "speed": "slow", "meters": 0.3}}
+"back up" -> {"tool": "drive", "args": {"direction": "backward", "speed": null, "meters": null}}
+"reverse fast" -> {"tool": "drive", "args": {"direction": "backward", "speed": "fast", "meters": null}}
+"speed up" -> {"tool": "change_speed", "args": {"change": "faster"}}
+"go slower" -> {"tool": "change_speed", "args": {"change": "slower"}}
+"turn left thirty degrees" -> {"tool": "turn", "args": {"direction": "left", "degrees": 30}}
+"turn right" -> {"tool": "turn", "args": {"direction": "right", "degrees": 90}}
+"turn around" -> {"tool": "turn", "args": {"direction": "left", "degrees": 180}}
+"point the camera to the left" -> {"tool": "move_camera", "args": {"direction": "left", "amount": "normal"}}
 "explore the room for ten minutes" -> {"tool": "start_exploration", "args": {"minutes": 10}}
-"come back home" -> {"tool": "go_home", "args": {}}
+"go back to where you started" -> {"tool": "go_home", "args": {}}
 "it's too dark in here" -> {"tool": "set_lights", "args": {"target": "both", "state": "on"}}
 "snap a picture" -> {"tool": "take_photo", "args": {"camera": "top"}}
 "look a little to the left" -> {"tool": "move_camera", "args": {"direction": "left", "amount": "small"}}
@@ -102,19 +119,35 @@ Examples:
 "open the door" -> {"tool": "unsupported", "args": {}}"""
 
 _ENUMS = {
+    "drive": {"direction": ("forward", "backward"), "speed": ("slow", "normal", "fast")},
+    "turn": {"direction": ("left", "right")},
+    "change_speed": {"change": ("faster", "slower")},
     "set_lights": {"target": ("base", "head", "both"), "state": ("on", "off")},
     "take_photo": {"camera": ("top", "bottom")},
     "move_camera": {"direction": ("left", "right", "up", "down", "center"), "amount": ("small", "normal", "large")},
     "get_status": {"topic": ("battery", "detections", "activity")},
 }
 _ARG_DEFAULTS = {
+    "drive": {"direction": "forward"},
+    "turn": {"degrees": 90},
     "start_exploration": {"minutes": 5},
     "set_lights": {"target": "both", "state": "on"},
     "take_photo": {"camera": "top"},
     "move_camera": {"amount": "normal"},
     "get_status": {"topic": "battery"},
 }
-ROBOT_TOOLS = ("start_exploration", "go_home", "set_lights", "take_photo", "move_camera", "get_status")
+ROBOT_TOOLS = ("drive", "turn", "change_speed", "start_exploration", "go_home", "set_lights", "take_photo",
+               "move_camera", "get_status")
+
+
+_SPEED_WORDS = re.compile(r"slow|fast|quick|speed|careful|gentl|hurry|rapid|normal|regular|full|little|bit", re.I)
+
+
+def _number(value: Any) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def parse_tool_call(raw: str) -> Tuple[str, Dict[str, Any]]:
@@ -154,6 +187,17 @@ def parse_tool_call(raw: str) -> Tuple[str, Dict[str, Any]]:
             clean[k] = v
     if tool == "move_camera" and "direction" not in clean:
         return ("clarify", {"question": "Which way should I look?"})
+    if tool == "turn":
+        if "direction" not in clean:
+            return ("clarify", {"question": "Should I turn left or right?"})
+        deg = _number(args.get("degrees"))
+        clean["degrees"] = max(5, min(360, int(round(deg)))) if deg and deg > 0 else 90
+    if tool == "change_speed" and "change" not in clean:
+        return ("clarify", {"question": "Faster or slower?"})
+    if tool == "drive":
+        meters = _number(args.get("meters"))
+        if meters and meters > 0:
+            clean["meters"] = round(max(0.1, min(5.0, meters)), 2)
     if tool == "start_exploration":
         try:
             clean["minutes"] = max(1, min(120, int(round(float(args.get("minutes", 5))))))
@@ -313,7 +357,10 @@ class VoiceAssistant:
         stop = match_stop(text)
         if stop:
             return stop, {}
-        return parse_tool_call(self._ask_llm(text))
+        tool, args = parse_tool_call(self._ask_llm(text))
+        if tool == "drive" and "speed" in args and not _SPEED_WORDS.search(text):
+            del args["speed"]  # the small LLM often adds "normal" by itself: keep the current speed instead
+        return tool, args
 
     def _run_tool(self, tool: str, args: Dict[str, Any], transcript: str) -> str:
         if tool == "clarify":
@@ -387,6 +434,29 @@ class VoiceAssistant:
         with wave.open(buf, "wb") as wf:
             self.tts.synthesize_wav(text, wf)
         return buf.getvalue()
+
+    def say(self, text: str) -> None:
+        """A sentence the robot says by itself (e.g. it stopped for an obstacle while driving by voice).
+        Does not change the state: it may arrive while the operator is talking."""
+        text = str(text or "").strip()[:300]
+        if not text:
+            return
+
+        def run() -> None:
+            wav = b""
+            try:
+                if self.tts is not None:
+                    wav = self.synthesize(text)
+            except Exception as exc:
+                print(f"[Voice] TTS failed: {exc!r}")  # the robot falls back to espeak with the text
+            print(f"[Voice] robot says: {text}")
+            self._emit("voice_reply_push", {
+                "text": text,
+                "transcript": "",
+                "wav_b64": base64.b64encode(wav).decode("ascii") if wav else "",
+            })
+
+        threading.Thread(target=run, daemon=True, name="voice-say").start()
 
     def _speak(self, text: str, transcript: str) -> None:
         self._set_state("speaking", text)

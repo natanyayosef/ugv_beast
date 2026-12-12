@@ -408,6 +408,11 @@ class OffboardAiWorker:
         def on_voice_listen(_data: Any = None) -> None:
             self.voice.listen()
 
+        @self.sio.on("voice_say")
+        def on_voice_say(data: Any = None) -> None:
+            if isinstance(data, dict):
+                self.voice.say(str(data.get("text") or ""))
+
         @self.sio.on("ai_status")
         def on_ai_status(data: Any) -> None:
             if isinstance(data, dict):

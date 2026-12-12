@@ -78,7 +78,12 @@ export const App: React.FC = () => {
 
     // Spoken reply of the voice assistant: show it, and play it unless the operator browser is muted
     const unsubVoiceReply = wsClient.onVoiceReply((reply) => {
-      uiStore.addToast({ kind: 'info', message: `🎙 "${reply.transcript}" — ${reply.text}` });
+      // No transcript: the robot speaks by itself (e.g. it stopped for an obstacle while driving by voice)
+      uiStore.addToast(
+        reply.transcript
+          ? { kind: 'info', message: `🎙 "${reply.transcript}" — ${reply.text}` }
+          : { kind: 'warning', message: `🤖 ${reply.text}` }
+      );
       if (reply.wav_b64 && !voiceStore.getState().mute_browser) {
         new Audio(`data:audio/wav;base64,${reply.wav_b64}`).play().catch(() => {
           // Autoplay blocked until the operator interacts with the page once

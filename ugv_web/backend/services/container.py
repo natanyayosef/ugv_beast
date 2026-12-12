@@ -9,6 +9,7 @@ from services.ros_link import RosLink
 from services.ros_launcher import RosLauncher
 from services.rpi_bridge import RpiBridge
 from services.vehicle_sounds import VehicleSounds
+from services.voice_drive import VoiceDriver
 from services.voice_hub import VoiceHub
 
 
@@ -30,6 +31,8 @@ class ServiceRegistry:
         self.autonomy = AutonomyService(self.ros, self.estop)
         # Bottom camera: while ROS runs the OAK driver, frames come from ROS instead of direct depthai
         self.cameras.set_ros_oak_source(self.autonomy.ros_owns_oak, self.autonomy.oak_jpeg)
+        # Driving by voice (forward / back / turn by angle / faster / slower) with a lidar obstacle check
+        self.voice_drive = VoiceDriver(self.rpi, self.estop, self.autonomy)
         # English voice assistant: executes the tools picked by the PC worker (see ugv_ai_worker/VOICE_COMMANDS.md)
         self.voice = VoiceHub(self)
 

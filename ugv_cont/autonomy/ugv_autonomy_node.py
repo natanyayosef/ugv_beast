@@ -48,7 +48,9 @@ import render as R  # noqa: E402
 import map2d  # noqa: E402
 import scene3d  # noqa: E402
 from voxel_map import depth_to_points, quat_to_matrix, transform_points  # noqa: E402
-from explore import find_frontiers, summarize_exploration  # noqa: E402
+from explore import (STOP_CLEARANCE_M, find_frontiers, front_bumper_clearance,  # noqa: E402
+                     corridor_free_run, pick_explore_direction, rear_bumper_clearance,
+                     side_steering_bias, summarize_exploration, wrap_angle)
 
 import rclpy  # noqa: E402
 from rclpy.action import ActionClient  # noqa: E402
@@ -284,6 +286,9 @@ class AutonomyNode(Node):
         self.scan_base_xy = np.zeros((0, 2), np.float32)   # robot frame, for the radar
         self.scan_map_xy = np.zeros((0, 2), np.float32)    # map frame, for overlays
         self.scan_buf: deque = deque(maxlen=20)             # (stamp sec, robot-frame xy) for keyframes
+        self.oak_obs_base_xy = np.zeros((0, 2), np.float32)  # low/front OAK obstacles in base_footprint
+        self.oak_obs_ts = 0.0
+        self._last_turn_cmd_ts = 0.0
         self.plan_xy = np.zeros((0, 2), np.float32)
         self.last_rgb: Optional[Image] = None
         self.last_depth: Optional[Image] = None
@@ -643,7 +648,22 @@ class AutonomyNode(Node):
             if frame is None:
                 return
             pts, _, depth_msg, _ = frame
-            self.obstacle_pub.publish(make_cloud(pts, depth_msg.header.frame_id, depth_msg.header.stamp))
+            # Static robot-internal TF (camera -> base_footprint) has zero odometry/SLAM yaw lag:
+            # keep low/mid obstacles (6-45 cm above floor, <=1.8 m) for direct 20 cm reactive avoidance.
+            base_pts = self._tf_points(pts, depth_msg.header.frame_id, "base_footprint", None)
+            if base_pts is not None and base_pts.shape[0]:
+                keep = (
+                    (base_pts[:, 2] >= 0.06)
+                    & (base_pts[:, 2] <= 0.45)
+                    & ((base_pts[:, 0] ** 2 + base_pts[:, 1] ** 2) <= 1.8 ** 2)
+                )
+                with self.lock:
+                    self.oak_obs_base_xy = base_pts[keep, :2].astype(np.float32)
+                    self.oak_obs_ts = time.time()
+            # Gate Nav2 PointCloud2 updates during turns so lagged yaw does not smear ghost obstacles
+            # onto open floor in local_costmap.
+            if self.odom_ang_vel <= 0.25 and (time.time() - self._last_turn_cmd_ts) > 0.35:
+                self.obstacle_pub.publish(make_cloud(pts, depth_msg.header.frame_id, depth_msg.header.stamp))
         except Exception as exc:
             self._error(f"obstacles: {exc}")
 
@@ -1191,6 +1211,7 @@ class AutonomyNode(Node):
         for _ in range(3):
             self.cmd_pub.publish(Twist())
         with self.lock:
+            self.plan_xy = np.zeros((0, 2), np.float32)
             if self.nav["state"] in ("starting", "navigating"):
                 self.nav.update(state="canceled", message=reason)
             self.nav["patrol"] = False
@@ -1199,27 +1220,63 @@ class AutonomyNode(Node):
                 self.explore.update(active=False, phase="stopped")
         return {"ok": True, "message": reason}
 
-    # ---------------------------------------------------------------- autonomous exploration
+    # ---------------------------------------------------------------- autonomous exploration (direct reactive)
+    EXPLORE_STOP_M = STOP_CLEARANCE_M       # 0.20 m (20 cm from front bumper)
+    EXPLORE_CRUISE_MPS = 0.16               # steady straight forward speed (m/s)
+    EXPLORE_SLOW_MPS = 0.11                 # gentle approach speed when < 38 cm from obstacle
+    EXPLORE_TURN_RADS = 0.42                # gentle turn command (scaled in ros_link.py to ~25-30 deg/s)
+    EXPLORE_TURN_FINE_RADS = 0.32           # finer turn rate for the last ~25 deg
+    EXPLORE_TURN_STOP_TOL = 0.16            # ~9 deg lead angle to prevent turn overshoot
+
+    def _send_vel(self, vx: float = 0.0, wz: float = 0.0) -> None:
+        msg = Twist()
+        msg.linear.x = float(vx)
+        msg.angular.z = float(wz)
+        if abs(wz) > 0.15:
+            self._last_turn_cmd_ts = time.time()
+        self.cmd_pub.publish(msg)
+
+    def _stop_motors(self, settle_sec: float = 0.2) -> None:
+        for _ in range(3):
+            self._send_vel(0.0, 0.0)
+            time.sleep(0.03)
+        if settle_sec > 0.09:
+            time.sleep(settle_sec - 0.09)
+
+    def _live_obstacles_base(self) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[float]]:
+        with self.lock:
+            scan_xy = self.scan_base_xy.copy()
+            oak_fresh = (time.time() - self.oak_obs_ts) < 1.0
+            oak_xy = self.oak_obs_base_xy.copy() if oak_fresh and self.oak_obs_base_xy.shape[0] else None
+        return scan_xy, oak_xy, self._age("scan")
+
     def explore_start(self, max_minutes: float, return_home: bool, save_name: Optional[str]) -> Dict[str, Any]:
-        """Drive to frontiers (edges of the unknown) until the map is complete or time runs out.
-        Obstacles: lidar + OAK depth in the Nav2 costmaps; stuck/failed goals are blacklisted."""
+        """Direct reactive exploration: drives straight toward open/unmapped areas until 20 cm from
+        an obstacle (LiDAR + OAK depth), stops, turns gently to the next open space, and repeats."""
         with self.lock:
             mode = self.mode
         if mode != "mapping":
             return {"ok": False, "message": "חקירה אוטומטית עובדת רק במצב מיפוי. התחל 'מיפוי חדש' קודם."}
-        if self.nav_to_pose is None:
-            return {"ok": False, "message": "Nav2 לא זמין בקונטיינר"}
+        # Cancel any leftover Nav2 goal so Nav2 never competes on /cmd_vel while exploring directly
+        handle = self._goal_handle
+        self._goal_handle = None
+        if handle is not None:
+            try:
+                handle.cancel_goal_async()
+            except Exception:
+                pass
         self._nav_seq += 1
         seq = self._nav_seq
         now = time.time()
         max_minutes = max(1.0, min(120.0, float(max_minutes)))
         with self.lock:
+            self.plan_xy = np.zeros((0, 2), np.float32)
             self.explore = {"active": True, "started": now, "deadline": now + max_minutes * 60, "reached": 0,
                             "failed": 0, "frontiers": None, "phase": "starting", "saved_as": None,
                             "return_home": bool(return_home),
                             "save_name": None if save_name is None else save_name.strip()}
         self._set_nav(state="starting", goal=None, patrol=False, loops=0, distance_remaining=None,
-                      current_wp=None, total_wp=0, exploring=True, message="מתחיל חקירה אוטומטית...")
+                      current_wp=None, total_wp=0, exploring=True, message="מתחיל סריקה וחקירה אוטומטית...")
         if not self.oak_wanted or not ProcessManager.any_running("__node:=oak"):
             threading.Thread(target=self.start_oak, daemon=True).start()
         threading.Thread(target=self._explore_loop, args=(seq,), daemon=True, name="explore").start()
@@ -1230,8 +1287,10 @@ class AutonomyNode(Node):
             self.explore.update(kw)
 
     def _nav_blocking(self, seq: int, x: float, y: float, yaw: float, timeout: float,
-                      stall_sec: float = 25.0) -> str:
+                      stall_sec: float = 20.0) -> str:
         """Sends one NavigateToPose goal and waits. Returns succeeded|failed|stuck|timeout|canceled."""
+        if self.nav_to_pose is None or not self._ensure_nav(self.nav_to_pose):
+            return "failed"
         goal = NavigateToPose.Goal()
         goal.pose = self._pose_msg(x, y, yaw)
         progress = {"best": None, "t": time.time()}
@@ -1271,78 +1330,253 @@ class AutonomyNode(Node):
         status = res_fut.result().status
         return {4: "succeeded", 5: "canceled"}.get(status, "failed")
 
+    def _explore_backup_if_tight(self, seq: int) -> None:
+        """If the front bumper is closer than 13 cm to an obstacle and the rear is clear, back up gently."""
+        scan_xy, oak_xy, scan_age = self._live_obstacles_base()
+        if scan_age is None or scan_age > 1.2:
+            return
+        if front_bumper_clearance(scan_xy, oak_xy) >= 0.13 or rear_bumper_clearance(scan_xy) <= 0.20:
+            return
+        t0 = time.time()
+        while seq == self._nav_seq and (time.time() - t0) < 0.75:
+            scan_xy, oak_xy, scan_age = self._live_obstacles_base()
+            if scan_age is None or scan_age > 1.2:
+                break
+            if front_bumper_clearance(scan_xy, oak_xy) >= 0.22 or rear_bumper_clearance(scan_xy) <= 0.16:
+                break
+            self._send_vel(-self.EXPLORE_SLOW_MPS, 0.0)
+            time.sleep(0.05)
+        self._stop_motors(0.20)
+
+    def _explore_turn_to(self, seq: int, target_yaw: float, max_sec: float = 7.5) -> bool:
+        """Turns gently in place toward `target_yaw` without overshooting. Returns False if canceled."""
+        pose = self.robot_pose()
+        if pose is None:
+            return True
+        err = wrap_angle(target_yaw - pose[2])
+        if abs(err) <= self.EXPLORE_TURN_STOP_TOL:
+            return True
+        self._explore_set(phase="turning")
+        t0 = time.time()
+        last_yaw = pose[2]
+        last_move_t = t0
+        while seq == self._nav_seq and time.time() < self.explore["deadline"] and (time.time() - t0) < max_sec:
+            pose = self.robot_pose()
+            if pose is None:
+                break
+            err = wrap_angle(target_yaw - pose[2])
+            if abs(err) <= self.EXPLORE_TURN_STOP_TOL:
+                break
+            if abs(wrap_angle(pose[2] - last_yaw)) >= math.radians(3.0):
+                last_yaw = pose[2]
+                last_move_t = time.time()
+            elif (time.time() - last_move_t) > 2.4:
+                # Tracks stalled during turn
+                break
+            rate = self.EXPLORE_TURN_FINE_RADS if abs(err) < math.radians(25.0) else self.EXPLORE_TURN_RADS
+            self._send_vel(0.0, rate if err > 0.0 else -rate)
+            time.sleep(0.05)
+        self._stop_motors(0.25)  # let rf2o, SLAM and OAK settle on the new heading
+        return seq == self._nav_seq
+
+    def _explore_cruise_leg(self, seq: int, goal_xy: Tuple[float, float],
+                            max_sec: float = 18.0) -> Tuple[str, float]:
+        """Drives straight forward toward `goal_xy` until within 20 cm of an obstacle or at `goal_xy`."""
+        start_pose = self.robot_pose()
+        if start_pose is None:
+            return "no_pose", 0.0
+        sx, sy, _ = start_pose
+        gx, gy = goal_xy
+        self._explore_set(phase="driving")
+        t0 = time.time()
+        best_prog = 0.0
+        last_prog_t = t0
+
+        while seq == self._nav_seq and time.time() < self.explore["deadline"] and (time.time() - t0) < max_sec:
+            pose = self.robot_pose()
+            scan_xy, oak_xy, scan_age = self._live_obstacles_base()
+            if pose is None or scan_age is None or scan_age > 1.2:
+                self._send_vel(0.0, 0.0)
+                time.sleep(0.1)
+                continue
+
+            x, y, yaw = pose
+            traveled = math.hypot(x - sx, y - sy)
+            if traveled > best_prog + 0.04:
+                best_prog = traveled
+                last_prog_t = time.time()
+
+            clear = front_bumper_clearance(scan_xy, oak_xy)
+            if clear <= self.EXPLORE_STOP_M:
+                self._stop_motors(0.25)
+                return "obstacle_20cm", traveled
+
+            dist = math.hypot(gx - x, gy - y)
+            with self.lock:
+                self.plan_xy = np.array([[x, y], [gx, gy]], dtype=np.float32)
+            self._set_nav(distance_remaining=round(dist, 2))
+            if dist <= 0.24:
+                self._stop_motors(0.18)
+                return "reached", traveled
+
+            if (time.time() - last_prog_t) > 3.2:
+                # Physically snagged even though sensors looked clear -> stop & back off gently
+                self._stop_motors(0.15)
+                if rear_bumper_clearance(scan_xy) > 0.20:
+                    for _ in range(10):
+                        if seq != self._nav_seq:
+                            break
+                        self._send_vel(-self.EXPLORE_SLOW_MPS, 0.0)
+                        time.sleep(0.05)
+                    self._stop_motors(0.20)
+                return "jammed", traveled
+
+            yaw_err = wrap_angle(math.atan2(gy - y, gx - x) - yaw)
+            if abs(yaw_err) > math.radians(55.0):
+                self._stop_motors(0.15)
+                return "realign", traveled
+
+            vx = self.EXPLORE_SLOW_MPS if clear < 0.38 else self.EXPLORE_CRUISE_MPS
+            wz = max(-0.18, min(0.18, 0.55 * yaw_err)) + side_steering_bias(scan_xy, oak_xy)
+            wz = max(-0.24, min(0.24, wz))
+            self._send_vel(vx, wz)
+            time.sleep(0.05)
+
+        self._stop_motors(0.15)
+        pose = self.robot_pose()
+        traveled = math.hypot(pose[0] - sx, pose[1] - sy) if pose else best_prog
+        return ("canceled" if seq != self._nav_seq else "leg_done"), traveled
+
     def _explore_loop(self, seq: int) -> None:
         try:
-            self._set_nav(state="starting", message="מפעיל את Nav2 (עד ~30 שניות)")
-            if not self._ensure_nav(self.nav_to_pose):
-                self._set_nav(state="failed", exploring=False, message="Nav2 לא עלה. בדוק /tmp/ugv_nav.log")
-                self._explore_set(active=False, phase="failed")
-                return
             blacklist: List[Tuple[float, float]] = []
+            avoid_headings: deque = deque(maxlen=2)
             empty_rounds = 0
             retried_blacklist = False
+            initial_spin_done = False
+
             while seq == self._nav_seq and time.time() < self.explore["deadline"]:
                 pose = self.robot_pose()
+                scan_xy, oak_xy, scan_age = self._live_obstacles_base()
                 with self.lock:
                     grid = self.grid
-                if pose is None or grid is None:
-                    self._set_nav(message="ממתין למפה ולמיקום...")
-                    time.sleep(1.0)
+                if pose is None or scan_age is None or scan_age > 1.5:
+                    self._set_nav(state="starting", message="ממתין ללידר ולמיקום...")
+                    time.sleep(0.4)
                     continue
-                data, info = grid
-                frontiers = find_frontiers(data, info.width, info.height, info.resolution, info.origin_x,
-                                           info.origin_y, (pose[0], pose[1]), blacklist=blacklist)
-                self._explore_set(frontiers=len(frontiers))
-                if not frontiers:
+
+                frontiers = []
+                if grid is not None:
+                    data, info = grid
+                    frontiers = find_frontiers(data, info.width, info.height, info.resolution, info.origin_x,
+                                               info.origin_y, (pose[0], pose[1]), blacklist=blacklist)
+                    self._explore_set(frontiers=len(frontiers))
+
+                if grid is not None and not frontiers:
+                    if not initial_spin_done and self.explore["reached"] == 0:
+                        initial_spin_done = True
+                        self._set_nav(state="navigating", message="סורק סביב לאיתור אזורים פתוחים...")
+                        if not self._explore_turn_to(seq, wrap_angle(pose[2] + math.radians(110.0))):
+                            return
+                        time.sleep(0.8)
+                        continue
                     empty_rounds += 1
                     if empty_rounds >= 3 and blacklist and not retried_blacklist:
-                        # goals often fail right after start (costmap not ready yet): retry them once
                         log(f"explore: no new frontiers, retrying {len(blacklist)} skipped goals")
                         blacklist.clear()
-                        with self.lock:  # each retried goal is counted again (reached or failed)
+                        with self.lock:
                             self.explore["failed"] = 0
                         retried_blacklist = True
                         empty_rounds = 0
                         continue
-                    if empty_rounds >= 3:  # map stable and nothing left to explore
+                    if empty_rounds >= 3:
                         break
-                    self._set_nav(state="navigating", message="מחפש אזורים לא ממופים...")
-                    time.sleep(2.5)  # let SLAM integrate the latest scans
+                    self._set_nav(state="navigating", message="מעדכן מפה ובודק אזורים לא ממופים...")
+                    time.sleep(1.5)
                     continue
                 empty_rounds = 0
-                f = frontiers[0]
-                yaw = math.atan2(f.y - pose[1], f.x - pose[0])
-                self._explore_set(phase="driving")
-                self._set_nav(state="navigating", goal=[round(f.x, 2), round(f.y, 2)],
-                              message=f"נוסע לגבול לא ממופה ({f.distance:.1f} מ', נותרו {len(frontiers)} אזורים)")
-                result = self._nav_blocking(seq, f.x, f.y, yaw, timeout=max(45.0, f.distance * 25))
-                if result == "canceled" or seq != self._nav_seq:
+
+                self._explore_backup_if_tight(seq)
+                if seq != self._nav_seq:
                     return
-                if result == "succeeded":
+                pose = self.robot_pose() or pose
+                scan_xy, oak_xy, _ = self._live_obstacles_base()
+
+                choice = pick_explore_direction(
+                    pose, scan_xy, frontiers=frontiers, oak_base_xy=oak_xy,
+                    avoid_headings=list(avoid_headings), stop_clearance=self.EXPLORE_STOP_M,
+                )
+                if choice is None:
+                    # Boxed in closely on all sides: turn ~95 deg to free the view / unstick
+                    self._set_nav(state="navigating", message="מכשולים קרובים - מסתובב לחיפוש מעבר פנוי...")
+                    if not self._explore_turn_to(seq, wrap_angle(pose[2] + math.radians(95.0))):
+                        return
+                    continue
+
+                gx, gy = choice.goal_xy
+                leg_dist = math.hypot(gx - pose[0], gy - pose[1])
+                with self.lock:
+                    self.plan_xy = np.array([[pose[0], pose[1]], [gx, gy]], dtype=np.float32)
+                f_txt = f", נותרו {len(frontiers)} אזורים" if frontiers else ""
+                self._set_nav(state="navigating", goal=[round(gx, 2), round(gy, 2)],
+                              distance_remaining=round(leg_dist, 2),
+                              message=f"מסתובב ונוסע לאזור פתוח ({leg_dist:.1f} מ'{f_txt})")
+
+                if not self._explore_turn_to(seq, choice.target_yaw):
+                    return
+                if seq != self._nav_seq:
+                    return
+
+                self._set_nav(state="navigating", goal=[round(gx, 2), round(gy, 2)],
+                              message=f"נוסע ישר לסריקה ({leg_dist:.1f} מ'{f_txt})")
+                reason, traveled = self._explore_cruise_leg(seq, (gx, gy))
+                if reason == "canceled" or seq != self._nav_seq:
+                    return
+
+                if traveled >= 0.25 or reason == "reached":
                     with self.lock:
                         self.explore["reached"] += 1
+                    # Discourage immediately bouncing 180 deg straight back along the leg just driven
+                    avoid_headings.append(wrap_angle(choice.target_yaw + math.pi))
                 else:
-                    blacklist.append((f.x, f.y))
-                    with self.lock:
-                        self.explore["failed"] += 1
-                    log(f"explore: goal ({f.x:.2f},{f.y:.2f}) {result} -> blacklisted")
-                time.sleep(0.5)
+                    # Blocked right away in that direction: avoid picking it again immediately
+                    avoid_headings.append(choice.target_yaw)
+                    if frontiers and choice.is_frontier:
+                        f0 = frontiers[0]
+                        if abs(wrap_angle(math.atan2(f0.y - pose[1], f0.x - pose[0]) - choice.target_yaw)) < 0.45:
+                            blacklist.append((f0.x, f0.y))
+                            with self.lock:
+                                self.explore["failed"] += 1
+                            log(f"explore: frontier ({f0.x:.2f},{f0.y:.2f}) blocked ({reason}) -> blacklisted")
 
             if seq != self._nav_seq:
                 return
+            with self.lock:
+                self.plan_xy = np.zeros((0, 2), np.float32)
             timed_out = time.time() >= self.explore["deadline"]
             with self.lock:
                 reached, failed = int(self.explore["reached"]), int(self.explore["failed"])
             outcome = summarize_exploration(reached, failed, timed_out)
             log(f"explore: finished reached={reached} failed={failed} timed_out={timed_out} ok={outcome.ok}")
-            # No goal reached -> the robot never left the start area; driving "home" only spins it in
-            # place, which smears the map while the yaw estimate is unreliable.
+
             if self.explore.get("return_home") and reached > 0:
                 self._explore_set(phase="returning")
                 self._set_nav(state="navigating", goal=[0.0, 0.0], message=outcome.message + ". חוזר לנקודת המוצא...")
-                self._nav_blocking(seq, 0.0, 0.0, 0.0, timeout=180.0)
+                pose = self.robot_pose()
+                dist_home = math.hypot(pose[0], pose[1]) if pose else 0.0
+                if pose is not None and dist_home > 0.28:
+                    scan_xy, oak_xy, _ = self._live_obstacles_base()
+                    home_yaw = math.atan2(-pose[1], -pose[0])
+                    rel_home = wrap_angle(home_yaw - pose[2])
+                    pts = scan_xy if oak_xy is None else np.vstack([scan_xy, oak_xy])
+                    if corridor_free_run(pts, rel_home, stop_clearance=self.EXPLORE_STOP_M) >= dist_home - 0.15:
+                        if self._explore_turn_to(seq, home_yaw):
+                            self._explore_cruise_leg(seq, (0.0, 0.0), max_sec=25.0)
+                    elif self.nav_to_pose is not None:
+                        self._nav_blocking(seq, 0.0, 0.0, 0.0, timeout=120.0)
                 if seq != self._nav_seq:
                     return
+
             saved = None
             msg = outcome.message
             if self.explore.get("save_name") is not None:
@@ -1361,6 +1595,10 @@ class AutonomyNode(Node):
             traceback.print_exc()
             self._explore_set(active=False, phase="failed")
             self._set_nav(state="failed", exploring=False, message=f"החקירה נעצרה בשגיאה: {exc}")
+        finally:
+            self._stop_motors(0.05)
+            with self.lock:
+                self.plan_xy = np.zeros((0, 2), np.float32)
 
     # ---------------------------------------------------------------- rendering (server-side fallbacks)
     # The main 3D view is drawn by the browser (three.js) from /scene/*. These JPEGs are for saved-map

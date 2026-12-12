@@ -102,6 +102,7 @@ class VoiceHub:
                 "last_transcript": self.last_transcript,
                 "last_reply": self.last_reply,
                 "last_ts": self.last_ts,
+                "drive": self._registry.voice_drive.status(),
             }
 
     # ------------------------------------------------------------------ command execution
@@ -122,6 +123,7 @@ class VoiceHub:
 
     def _tool_stop(self, _a: Dict[str, Any], _emit: Callable[[str, Any], None]) -> Dict[str, Any]:
         reg = self._registry
+        reg.voice_drive.cancel(stop_motors=True)
         reg.rpi.send_immediate_stop()
         try:
             reg.autonomy.action({"action": "cancel", "reason": "Voice: stop"})
@@ -147,6 +149,7 @@ class VoiceHub:
         except (TypeError, ValueError):
             minutes = 5
         minutes = max(1, min(120, minutes))
+        self._registry.voice_drive.cancel(stop_motors=True)
         res, _code = self._registry.autonomy.action({
             "action": "explore", "max_minutes": minutes, "return_home": True, "auto_save": True, "name": "",
         })
@@ -160,10 +163,49 @@ class VoiceHub:
             return {"ok": False, "say": ESTOP_ACTIVE_SAY}
         if not self._registry.autonomy.get_status().get("connected"):
             return {"ok": False, "say": "The navigation system is not running on the robot."}
+        self._registry.voice_drive.cancel(stop_motors=True)
         res, _code = self._registry.autonomy.action({"action": "goto", "x": 0.0, "y": 0.0, "yaw": 0.0})
         if not res.get("ok"):
             return {"ok": False, "say": "I couldn't start driving home.", "error": res.get("message")}
         return {"ok": True, "say": "Heading back to the start point."}
+
+    # ---- driving by voice (services/voice_drive.py does the motion and the obstacle checks)
+    def _yield_autonomy(self) -> None:
+        """Voice driving replaces a running Nav2 goal / exploration / patrol."""
+        st = self._registry.autonomy.remote() or {}
+        if (st.get("nav") or {}).get("state") in ("starting", "navigating"):
+            try:
+                self._registry.autonomy.action({"action": "cancel", "reason": "Voice driving"})
+            except Exception:
+                pass
+
+    def _tool_drive(self, a: Dict[str, Any], _emit: Callable[[str, Any], None]) -> Dict[str, Any]:
+        if self._estop_active:
+            return {"ok": False, "say": ESTOP_ACTIVE_SAY}
+        direction = "backward" if str(a.get("direction", "")).lower() == "backward" else "forward"
+        speed = str(a.get("speed") or "").lower() or None
+        try:
+            meters = float(a["meters"]) if a.get("meters") not in (None, "") else None
+        except (TypeError, ValueError):
+            meters = None
+        if meters is not None:
+            meters = max(0.1, min(5.0, meters))
+        self._yield_autonomy()
+        return self._registry.voice_drive.drive(direction, speed, meters)
+
+    def _tool_turn(self, a: Dict[str, Any], _emit: Callable[[str, Any], None]) -> Dict[str, Any]:
+        if self._estop_active:
+            return {"ok": False, "say": ESTOP_ACTIVE_SAY}
+        direction = "right" if str(a.get("direction", "")).lower() == "right" else "left"
+        try:
+            degrees = float(a.get("degrees", 90))
+        except (TypeError, ValueError):
+            degrees = 90.0
+        self._yield_autonomy()
+        return self._registry.voice_drive.turn(direction, degrees)
+
+    def _tool_change_speed(self, a: Dict[str, Any], _emit: Callable[[str, Any], None]) -> Dict[str, Any]:
+        return self._registry.voice_drive.change_speed(str(a.get("change", "faster")).lower())
 
     def _tool_set_lights(self, a: Dict[str, Any], emit: Callable[[str, Any], None]) -> Dict[str, Any]:
         target = str(a.get("target", "both")).lower()
@@ -232,6 +274,9 @@ class VoiceHub:
     def _describe_activity(self) -> str:
         if self._estop_active:
             return "I'm stopped. The emergency stop is active."
+        driving = self._registry.voice_drive.describe()
+        if driving:
+            return driving
         st = self._registry.autonomy.get_status()
         if not st.get("connected"):
             return "I'm in manual mode. The mapping system is not running."

@@ -1,9 +1,9 @@
 import React from 'react';
-import { Loader2, Mic, MicOff, Volume2, VolumeX } from 'lucide-react';
+import { Loader2, Mic, MicOff, Navigation, Volume2, VolumeX } from 'lucide-react';
 import { wsClient } from '../../services/wsClient';
 import { uiStore } from '../../stores/uiStore';
 import { useVoiceStore } from '../../stores/voiceStore';
-import type { VoiceWorkerState } from '../../types/robot';
+import type { VoiceDriveStatus, VoiceWorkerState } from '../../types/robot';
 
 export const VOICE_STATE_LABEL: Record<VoiceWorkerState, string> = {
   off: 'כבוי',
@@ -16,6 +16,25 @@ export const VOICE_STATE_LABEL: Record<VoiceWorkerState, string> = {
 };
 
 const BUSY_STATES: VoiceWorkerState[] = ['loading', 'listening', 'thinking', 'speaking'];
+
+const DRIVE_DIRECTION_LABEL: Record<string, string> = {
+  forward: 'קדימה',
+  backward: 'רוורס',
+  left: 'פונה שמאלה',
+  right: 'פונה ימינה',
+};
+const DRIVE_SPEED_LABEL: Record<VoiceDriveStatus['speed'], string> = {
+  slow: 'איטי',
+  normal: 'רגיל',
+  fast: 'מהיר',
+};
+
+function voiceDriveLabel(drive: VoiceDriveStatus): string {
+  const dir = drive.direction ? DRIVE_DIRECTION_LABEL[drive.direction] : '';
+  return drive.kind === 'turn'
+    ? `נהיגה קולית: ${dir}`
+    : `נהיגה קולית: ${dir} • ${DRIVE_SPEED_LABEL[drive.speed]}`;
+}
 
 /** Asks the PC worker to record one utterance; shows the server's refusal as a toast */
 export async function startVoiceListen(): Promise<void> {
@@ -36,25 +55,55 @@ export const VoiceTalkButton: React.FC = () => {
     ? 'עוזר קולי: שירות ה-AI במחשב לא מחובר'
     : `עוזר קולי (${VOICE_STATE_LABEL[voice.state]}) — לחץ ודבר באנגלית`;
 
+  const listening = voice.worker_connected && voice.state === 'listening';
+  const working = voice.worker_connected && (voice.state === 'thinking' || voice.state === 'speaking');
+  const drive = voice.drive;
+
   return (
-    <button
-      type="button"
-      className={`btn btn--icon ${voice.state === 'listening' ? 'btn--primary' : 'btn--secondary'}`}
-      aria-label={label}
-      title={label}
-      disabled={!usable && !busy}
-      onClick={() => {
-        if (usable) void startVoiceListen();
-      }}
-    >
-      {busy && voice.state !== 'listening' ? (
-        <Loader2 size={18} strokeWidth={1.75} className="spin" />
-      ) : voice.worker_connected ? (
-        <Mic size={18} strokeWidth={1.75} />
-      ) : (
-        <MicOff size={18} strokeWidth={1.75} />
+    <>
+      {drive?.active && (
+        <span
+          className="badge badge--action"
+          role="status"
+          aria-live="polite"
+          title="נהיגה בפקודות קוליות — כל נגיעה בג'ויסטיק או במקשים עוצרת אותה"
+        >
+          <Navigation size={14} strokeWidth={1.75} />
+          <span>{voiceDriveLabel(drive)}</span>
+        </span>
       )}
-    </button>
+      {listening && (
+        <span className="badge badge--danger voice-listening-badge" role="status" aria-live="assertive">
+          <span className="voice-rec-dot" aria-hidden="true" />
+          <span>
+            מקשיב<span className="hide-mobile"> — דבר באנגלית</span>
+          </span>
+        </span>
+      )}
+      {working && (
+        <span className="badge badge--action hide-mobile" role="status" aria-live="polite">
+          <span>{VOICE_STATE_LABEL[voice.state]}</span>
+        </span>
+      )}
+      <button
+        type="button"
+        className={`btn btn--icon ${listening ? 'btn--voice-listening' : 'btn--secondary'}`}
+        aria-label={label}
+        title={label}
+        disabled={!usable && !busy}
+        onClick={() => {
+          if (usable) void startVoiceListen();
+        }}
+      >
+        {busy && voice.state !== 'listening' ? (
+          <Loader2 size={18} strokeWidth={1.75} className="spin" />
+        ) : voice.worker_connected ? (
+          <Mic size={18} strokeWidth={1.75} />
+        ) : (
+          <MicOff size={18} strokeWidth={1.75} />
+        )}
+      </button>
+    </>
   );
 };
 
@@ -82,8 +131,10 @@ export const VoicePanel: React.FC = () => {
         <span>עוזר קולי (אנגלית)</span>
       </h2>
       <p className="type-caption prose-measure" style={{ color: 'var(--sys-text-secondary)' }}>
-        לחיצה על "דבר" מקליטה פקודה אחת ממיקרופון המחשב (למשל <bdi>"explore for ten minutes"</bdi>,{' '}
-        <bdi>"turn on the lights"</bdi>, <bdi>"stop"</bdi>). התשובה מושמעת ברובוט ובדפדפן.
+        לחיצה על "דבר" מקליטה פקודה אחת ממיקרופון המחשב (למשל <bdi>"drive forward slowly"</bdi>,{' '}
+        <bdi>"turn left thirty degrees"</bdi>, <bdi>"speed up"</bdi>, <bdi>"turn on the lights"</bdi>,{' '}
+        <bdi>"stop"</bdi>). התשובה מושמעת ברובוט ובדפדפן. בנהיגה קולית הרובוט עוצר לבד מול מכשול בלידר, אחרי 30
+        שניות בלי פקודה חדשה, או כשנוגעים בג'ויסטיק או במקשים.
       </p>
 
       <div className="field">

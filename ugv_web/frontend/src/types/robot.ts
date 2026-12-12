@@ -310,6 +310,15 @@ export interface VoiceStatus {
   last_transcript: string;
   last_reply: string;
   last_ts: number;
+  /** Driving by voice (services/voice_drive.py) */
+  drive?: VoiceDriveStatus;
+}
+
+export interface VoiceDriveStatus {
+  active: boolean;
+  kind: 'drive' | 'turn' | null;
+  direction: 'forward' | 'backward' | 'left' | 'right' | null;
+  speed: 'slow' | 'normal' | 'fast';
 }
 
 export interface VoiceReply {

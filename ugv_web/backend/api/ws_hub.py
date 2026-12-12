@@ -61,6 +61,39 @@ def register_ws_handlers(socketio: SocketIO) -> None:
             socketio.emit("voice_status", status)
         return status
 
+    def _deliver_voice_reply(text: str, transcript: str, wav_b64: str, skip_sender: bool = False) -> None:
+        """Plays a spoken reply on the robot (unless muted) and sends it to the browsers (sound unless muted)."""
+        registry.voice.record_reply(text, transcript)
+        settings = registry.voice.get_status()
+        if not settings["mute_robot"]:
+            wav = b""
+            if wav_b64:
+                import base64
+                try:
+                    wav = base64.b64decode(wav_b64)
+                except Exception:
+                    wav = b""
+            registry.audio.play_wav_bytes(wav, fallback_text=text)
+        reply: Dict[str, Any] = {"text": text, "transcript": transcript, "ts": time.time()}
+        if not settings["mute_browser"] and wav_b64:
+            reply["wav_b64"] = wav_b64
+        if skip_sender:
+            socketio.emit("voice_reply", reply, include_self=False)
+        else:
+            socketio.emit("voice_reply", reply)
+        _broadcast_voice_status()  # fresh read: the worker's 'ready' may have arrived while the reply played
+
+    def _voice_announce(text: str) -> None:
+        """A sentence the robot says by itself (e.g. it stopped for an obstacle while driving by voice).
+        The PC worker speaks it with the Piper voice when its models are loaded, else espeak on the robot."""
+        status = registry.voice.get_status()
+        if status["enabled"] and status["state"] in ("ready", "listening", "thinking", "speaking"):
+            socketio.emit("voice_say", {"text": text})
+        else:
+            _deliver_voice_reply(text, "", "")
+
+    registry.voice_drive.set_callbacks(_voice_announce, _broadcast_voice_status)
+
     def _telemetry_broadcast_loop() -> None:
         tick = 0
         while True:
@@ -98,6 +131,8 @@ def register_ws_handlers(socketio: SocketIO) -> None:
     def handle_disconnect():
         sid = getattr(request, "sid", "")
         registry.estop.handle_client_disconnect(sid)
+        # Same rule as manual driving: a lost client stops the robot (the PC worker hears "stop")
+        registry.voice_drive.cancel(stop_motors=True, say="Connection lost, so I stopped.")
         if registry.detections.handle_disconnect(sid):
             registry.voice.worker_disconnected()
             socketio.emit("ai_status", _build_ai_status_packet())
@@ -109,6 +144,7 @@ def register_ws_handlers(socketio: SocketIO) -> None:
     def handle_drive(payload: Any):
         data = payload if isinstance(payload, dict) else {}
         sid = getattr(request, "sid", "")
+        registry.voice_drive.cancel(stop_motors=False)  # the operator's joystick / keys always win
 
         if "speed_mode" in data:
             registry.rpi.set_speed_mode(str(data["speed_mode"]))
@@ -138,6 +174,7 @@ def register_ws_handlers(socketio: SocketIO) -> None:
     @socketio.on("stop")
     def handle_stop(_payload: Any = None):
         sid = getattr(request, "sid", "")
+        registry.voice_drive.cancel(stop_motors=False)
         registry.estop.record_drive_command(sid, False)
         registry.rpi.send_immediate_stop()
 
@@ -273,6 +310,8 @@ def register_ws_handlers(socketio: SocketIO) -> None:
     def handle_voice_settings_set(payload: Any = None):
         data = payload if isinstance(payload, dict) else {}
         registry.voice.update_settings(data)
+        if not registry.voice.settings["enabled"]:
+            registry.voice_drive.cancel(stop_motors=True)  # nobody could say "stop" any more
         return _broadcast_voice_status()
 
     @socketio.on("voice_listen")
@@ -308,22 +347,7 @@ def register_ws_handlers(socketio: SocketIO) -> None:
         text = str(data.get("text") or "")[:300]
         transcript = str(data.get("transcript") or "")[:300]
         wav_b64 = data.get("wav_b64") if isinstance(data.get("wav_b64"), str) else ""
-        registry.voice.record_reply(text, transcript)
-        settings = registry.voice.get_status()
-        if not settings["mute_robot"]:
-            wav = b""
-            if wav_b64:
-                import base64
-                try:
-                    wav = base64.b64decode(wav_b64)
-                except Exception:
-                    wav = b""
-            registry.audio.play_wav_bytes(wav, fallback_text=text)
-        reply: Dict[str, Any] = {"text": text, "transcript": transcript, "ts": time.time()}
-        if not settings["mute_browser"] and wav_b64:
-            reply["wav_b64"] = wav_b64
-        socketio.emit("voice_reply", reply, include_self=False)
-        _broadcast_voice_status()  # fresh read: the worker's 'ready' may have arrived while the reply played
+        _deliver_voice_reply(text, transcript, wav_b64, skip_sender=True)
         return {"ok": True}
 
     @socketio.on("ai_detections_push")

@@ -1,11 +1,15 @@
 """
-Frontier exploration: picks the next place to drive to so the robot maps an unknown area by itself.
+Frontier & reactive exploration for autonomous self-mapping on the UGV Beast.
 
-A frontier is a known-free map cell that touches unknown space. Frontier cells are grouped into
-clusters; for each large-enough cluster we choose a reachable, obstacle-clear cell near its middle
-and score it by (frontier size) / (distance from the robot). Goals that failed before are skipped.
+Combines:
+  1. Map frontier detection (`find_frontiers`): locates known-free map cells touching unknown space so
+     the robot knows where unmapped areas remain and when the map is complete.
+  2. Direct body-frame reactive guidance (`front_bumper_clearance`, `corridor_free_run`,
+     `pick_explore_direction`): drives straight into open/unmapped space using live 360-deg LiDAR +
+     front OAK depth in `base_footprint` (zero SLAM/odometry yaw lag), stopping at `STOP_CLEARANCE_M`
+     (0.20 m = 20 cm from the physical front bumper) to turn gently toward the next open area.
 
-Pure numpy + OpenCV (no ROS) so it can be unit-tested on a PC.
+Pure numpy + OpenCV (no ROS) so it can be unit-tested on any PC.
 """
 from __future__ import annotations
 
@@ -21,6 +25,18 @@ except Exception:  # pragma: no cover
     cv2 = None
 
 
+# Physical UGV Beast chassis around `base_footprint` (~0.26 m long x 0.22 m wide)
+ROBOT_HALF_LENGTH = 0.13   # m; front bumper is at x = +0.13 m, rear bumper at x = -0.13 m
+ROBOT_HALF_WIDTH = 0.11    # m; outer track edges are at y = +-0.11 m
+LANE_HALF_WIDTH = 0.15     # m; driving corridor half-width (11 cm track + 4 cm side clearance)
+STOP_CLEARANCE_M = 0.20    # m; stop & turn when an obstacle is 20 cm from the front bumper
+
+
+def wrap_angle(angle_rad: float) -> float:
+    """Wraps an angle in radians to [-pi, pi]."""
+    return (float(angle_rad) + math.pi) % (2.0 * math.pi) - math.pi
+
+
 @dataclass
 class Frontier:
     x: float            # goal point (map frame, meters)
@@ -32,8 +48,8 @@ class Frontier:
 
 def find_frontiers(data: np.ndarray, width: int, height: int, resolution: float, origin_x: float,
                    origin_y: float, robot_xy: Tuple[float, float],
-                   blacklist: Sequence[Tuple[float, float]] = (), clearance_m: float = 0.22,
-                   min_size_m: float = 0.3, min_goal_dist: float = 0.4, blacklist_radius: float = 0.5
+                   blacklist: Sequence[Tuple[float, float]] = (), clearance_m: float = 0.18,
+                   min_size_m: float = 0.3, min_goal_dist: float = 0.35, blacklist_radius: float = 0.45
                    ) -> List[Frontier]:
     """All usable frontiers, best first."""
     if cv2 is None:
@@ -109,6 +125,212 @@ def find_frontiers(data: np.ndarray, width: int, height: int, resolution: float,
 def best_frontier(*args, **kwargs) -> Optional[Frontier]:
     found = find_frontiers(*args, **kwargs)
     return found[0] if found else None
+
+
+# ------------------------------------------------------------------------------------------------
+# Direct reactive obstacle clearance & direction selection (body frame: +x forward, +y left)
+# ------------------------------------------------------------------------------------------------
+def denoise_oak_xy(oak_xy: Optional[np.ndarray], cell_m: float = 0.08, min_hits: int = 3) -> np.ndarray:
+    """Drops isolated 1-2 pixel stereo speckles while keeping real low obstacles (chair bases, bags)."""
+    if oak_xy is None:
+        return np.zeros((0, 2), dtype=np.float32)
+    pts = np.asarray(oak_xy, dtype=np.float32).reshape(-1, 2)
+    if pts.shape[0] < min_hits:
+        return np.zeros((0, 2), dtype=np.float32)
+    ok = np.isfinite(pts).all(axis=1) & ((np.abs(pts[:, 0]) > 0.12) | (np.abs(pts[:, 1]) > 0.10))
+    pts = pts[ok]
+    if pts.shape[0] < min_hits:
+        return np.zeros((0, 2), dtype=np.float32)
+    gx = np.floor(pts[:, 0] / cell_m).astype(np.int64)
+    gy = np.floor(pts[:, 1] / cell_m).astype(np.int64)
+    keys = (gx << 20) ^ (gy & 0xFFFFF)
+    _, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    return pts[counts[inv] >= min_hits]
+
+
+def front_bumper_clearance(scan_xy: np.ndarray, oak_xy: Optional[np.ndarray] = None,
+                           lane_half_w: float = LANE_HALF_WIDTH) -> float:
+    """Distance (m) from the physical front bumper (x=+0.13 m) to the nearest obstacle in the forward lane."""
+    best = 10.0
+    if scan_xy is not None:
+        s = np.asarray(scan_xy, dtype=np.float32).reshape(-1, 2)
+        if s.shape[0]:
+            in_lane = (
+                np.isfinite(s).all(axis=1)
+                & (s[:, 0] > ROBOT_HALF_LENGTH - 0.02)
+                & (np.abs(s[:, 1]) <= lane_half_w)
+            )
+            if np.any(in_lane):
+                best = min(best, float(np.min(s[in_lane, 0])) - ROBOT_HALF_LENGTH)
+
+    oak_clean = denoise_oak_xy(oak_xy)
+    if oak_clean.shape[0]:
+        in_lane = (oak_clean[:, 0] > ROBOT_HALF_LENGTH - 0.02) & (np.abs(oak_clean[:, 1]) <= lane_half_w)
+        xs = oak_clean[in_lane, 0]
+        if xs.shape[0] >= 3:
+            kth = float(np.partition(xs, 2)[2])
+            best = min(best, kth - ROBOT_HALF_LENGTH)
+        elif xs.shape[0] > 0:
+            best = min(best, float(np.min(xs)) - ROBOT_HALF_LENGTH)
+
+    return max(0.0, best)
+
+
+def rear_bumper_clearance(scan_xy: np.ndarray, lane_half_w: float = LANE_HALF_WIDTH) -> float:
+    """Distance (m) from the rear bumper (x=-0.13 m) to the nearest LiDAR obstacle behind the robot."""
+    if scan_xy is None:
+        return 10.0
+    s = np.asarray(scan_xy, dtype=np.float32).reshape(-1, 2)
+    if s.shape[0] == 0:
+        return 10.0
+    behind = (
+        np.isfinite(s).all(axis=1)
+        & (s[:, 0] < -(ROBOT_HALF_LENGTH - 0.01))
+        & (np.abs(s[:, 1]) <= lane_half_w)
+    )
+    if not np.any(behind):
+        return 10.0
+    return max(0.0, float(np.min(-s[behind, 0])) - ROBOT_HALF_LENGTH)
+
+
+def side_steering_bias(scan_xy: np.ndarray, oak_xy: Optional[np.ndarray] = None,
+                       max_bias: float = 0.16) -> float:
+    """Gentle angular velocity nudge (rad/s, +left / -right) away from close side walls while cruising."""
+    parts = []
+    if scan_xy is not None:
+        s = np.asarray(scan_xy, dtype=np.float32).reshape(-1, 2)
+        if s.shape[0]:
+            parts.append(s[np.isfinite(s).all(axis=1)])
+    oak_clean = denoise_oak_xy(oak_xy)
+    if oak_clean.shape[0]:
+        parts.append(oak_clean)
+    if not parts:
+        return 0.0
+    pts = np.vstack(parts)
+    fwd = (pts[:, 0] > 0.05) & (pts[:, 0] < 0.50)
+    left_pts = pts[fwd & (pts[:, 1] > ROBOT_HALF_WIDTH) & (pts[:, 1] < 0.28)]
+    right_pts = pts[fwd & (pts[:, 1] < -ROBOT_HALF_WIDTH) & (pts[:, 1] > -0.28)]
+
+    left_gap = (float(np.min(left_pts[:, 1])) - ROBOT_HALF_WIDTH) if left_pts.shape[0] else 0.30
+    right_gap = (float(np.min(-right_pts[:, 1])) - ROBOT_HALF_WIDTH) if right_pts.shape[0] else 0.30
+
+    push = 0.0
+    # Close obstacle on left -> steer gently right (negative); close on right -> steer left (positive)
+    if left_gap < 0.14:
+        push -= (0.14 - left_gap) / 0.14 * max_bias
+    if right_gap < 0.14:
+        push += (0.14 - right_gap) / 0.14 * max_bias
+    return max(-max_bias, min(max_bias, push))
+
+
+def corridor_free_run(pts_xy: np.ndarray, angle_rel: float, lane_half_w: float = LANE_HALF_WIDTH,
+                      stop_clearance: float = STOP_CLEARANCE_M, max_run: float = 4.0) -> float:
+    """How far (m) the robot can drive along `angle_rel` before its front bumper is `stop_clearance` from an obstacle."""
+    if pts_xy.shape[0] == 0:
+        return max_run
+    c = math.cos(-angle_rel)
+    s = math.sin(-angle_rel)
+    rx = pts_xy[:, 0] * c - pts_xy[:, 1] * s
+    ry = pts_xy[:, 0] * s + pts_xy[:, 1] * c
+    in_lane = (rx > ROBOT_HALF_LENGTH - 0.02) & (np.abs(ry) <= lane_half_w)
+    if not np.any(in_lane):
+        return max_run
+    nearest_bumper = max(0.0, float(np.min(rx[in_lane])) - ROBOT_HALF_LENGTH)
+    return min(max_run, max(0.0, nearest_bumper - stop_clearance))
+
+
+@dataclass
+class ExploreChoice:
+    target_yaw: float               # map-frame heading (radians) to turn to
+    goal_xy: Tuple[float, float]    # map-frame point (meters) at the end of this scan leg
+    free_run_m: float               # clear forward travel (meters) available before 20 cm stop
+    is_frontier: bool               # True when guided by an unmapped frontier
+
+
+def pick_explore_direction(
+    robot_pose: Tuple[float, float, float],
+    scan_base_xy: np.ndarray,
+    frontiers: Sequence[Frontier] = (),
+    oak_base_xy: Optional[np.ndarray] = None,
+    avoid_headings: Sequence[float] = (),
+    stop_clearance: float = STOP_CLEARANCE_M,
+    min_run_m: float = 0.22,
+) -> Optional[ExploreChoice]:
+    """Picks the best open direction to turn to and drive straight along.
+
+    Prefers wide-open corridors aligned with unmapped frontiers, avoids obstacles within
+    `stop_clearance` (20 cm) + `min_run_m`, and penalizes immediately bouncing straight back along
+    `avoid_headings` unless dead-ended.
+    """
+    rx, ry, ryaw = robot_pose
+    parts = []
+    if scan_base_xy is not None:
+        s = np.asarray(scan_base_xy, dtype=np.float32).reshape(-1, 2)
+        if s.shape[0]:
+            ok = np.isfinite(s).all(axis=1) & ((np.abs(s[:, 0]) > 0.12) | (np.abs(s[:, 1]) > 0.10))
+            if np.any(ok):
+                parts.append(s[ok])
+    oak_clean = denoise_oak_xy(oak_base_xy)
+    if oak_clean.shape[0]:
+        parts.append(oak_clean)
+    pts_xy = np.vstack(parts) if parts else np.zeros((0, 2), dtype=np.float32)
+
+    # 36 uniform directions (every 10 deg) + exact bearings to top frontiers
+    cand_rels: List[float] = [math.radians(deg) for deg in range(-180, 180, 10)]
+    top_frontiers = list(frontiers[:8])
+    frontier_bearings: List[Tuple[float, Frontier]] = []
+    for f in top_frontiers:
+        bearing = math.atan2(f.y - ry, f.x - rx)
+        frontier_bearings.append((bearing, f))
+        cand_rels.append(wrap_angle(bearing - ryaw))
+
+    def evaluate(threshold: float) -> Optional[ExploreChoice]:
+        best_score = -1e9
+        best_choice: Optional[ExploreChoice] = None
+        for rel in cand_rels:
+            run_m = corridor_free_run(pts_xy, rel, stop_clearance=stop_clearance)
+            if run_m < threshold:
+                continue
+            world_yaw = wrap_angle(ryaw + rel)
+            # Base score: open driving length + mild preference for smaller turns (smooth forward progress)
+            score = 0.85 * min(run_m, 3.2) + 0.35 * math.cos(rel)
+
+            matched_frontier: Optional[Frontier] = None
+            best_f_bonus = 0.0
+            for bearing, f in frontier_bearings:
+                align = math.cos(wrap_angle(world_yaw - bearing))
+                if align > 0.35:
+                    bonus = 2.6 * (align ** 2) * min(2.2, 0.5 + f.score * 1.8)
+                    if bonus > best_f_bonus:
+                        best_f_bonus = bonus
+                        if align > 0.92:
+                            matched_frontier = f
+            score += best_f_bonus
+
+            for bad_yaw in avoid_headings:
+                if abs(wrap_angle(world_yaw - bad_yaw)) < math.radians(28):
+                    score -= 1.6
+
+            if score > best_score:
+                best_score = score
+                if matched_frontier is not None:
+                    leg = min(matched_frontier.distance, run_m)
+                    gx = rx + leg * math.cos(world_yaw)
+                    gy = ry + leg * math.sin(world_yaw)
+                    is_f = True
+                else:
+                    leg = min(run_m, 2.2)
+                    gx = rx + leg * math.cos(world_yaw)
+                    gy = ry + leg * math.sin(world_yaw)
+                    is_f = bool(best_f_bonus > 0.4)
+                best_choice = ExploreChoice(world_yaw, (gx, gy), run_m, is_f)
+        return best_choice
+
+    choice = evaluate(min_run_m)
+    if choice is None:
+        # Tight corner: accept any direction with at least 8 cm of breathing room
+        choice = evaluate(0.08)
+    return choice
 
 
 @dataclass
