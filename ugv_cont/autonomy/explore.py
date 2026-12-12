@@ -109,3 +109,29 @@ def find_frontiers(data: np.ndarray, width: int, height: int, resolution: float,
 def best_frontier(*args, **kwargs) -> Optional[Frontier]:
     found = find_frontiers(*args, **kwargs)
     return found[0] if found else None
+
+
+@dataclass
+class ExploreOutcome:
+    ok: bool            # False -> report the run as failed
+    message: str        # operator-facing summary (Hebrew)
+    save_map: bool      # whether an auto-save is worth keeping
+
+
+def summarize_exploration(reached: int, failed: int, timed_out: bool) -> ExploreOutcome:
+    """How an exploration run ended, and whether its map is worth auto-saving.
+
+    "No frontiers left" only means the map is complete when no goal was skipped: skipped goals are
+    blacklisted, so their frontiers disappear from the search even though the area is still unmapped.
+    A run in which the robot reached no goal at all produced no usable map and is not saved.
+    """
+    if timed_out:
+        if reached == 0:
+            return ExploreOutcome(False, "הזמן המוקצב לחקירה הסתיים לפני שהרובוט הגיע ליעד כלשהו", False)
+        return ExploreOutcome(True, f"הזמן המוקצב לחקירה הסתיים (הושגו {reached} יעדים)", True)
+    if failed and reached == 0:
+        return ExploreOutcome(False, f"החקירה נכשלה: הרובוט לא הגיע לאף יעד ({failed} יעדים דולגו)", False)
+    if failed:
+        return ExploreOutcome(True, f"החקירה הסתיימה חלקית: הושגו {reached} יעדים, {failed} לא היו נגישים ודולגו",
+                              True)
+    return ExploreOutcome(True, "המיפוי הושלם - לא נשארו אזורים לא ממופים", True)

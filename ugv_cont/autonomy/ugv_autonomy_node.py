@@ -48,7 +48,7 @@ import render as R  # noqa: E402
 import map2d  # noqa: E402
 import scene3d  # noqa: E402
 from voxel_map import depth_to_points, quat_to_matrix, transform_points  # noqa: E402
-from explore import find_frontiers  # noqa: E402
+from explore import find_frontiers, summarize_exploration  # noqa: E402
 
 import rclpy  # noqa: E402
 from rclpy.action import ActionClient  # noqa: E402
@@ -1232,21 +1232,31 @@ class AutonomyNode(Node):
             if seq != self._nav_seq:
                 return
             timed_out = time.time() >= self.explore["deadline"]
-            done_msg = "הזמן המוקצב לחקירה הסתיים" if timed_out else "המיפוי הושלם - לא נשארו אזורים לא ממופים"
-            if self.explore.get("return_home"):
+            with self.lock:
+                reached, failed = int(self.explore["reached"]), int(self.explore["failed"])
+            outcome = summarize_exploration(reached, failed, timed_out)
+            log(f"explore: finished reached={reached} failed={failed} timed_out={timed_out} ok={outcome.ok}")
+            # No goal reached -> the robot never left the start area; driving "home" only spins it in
+            # place, which smears the map while the yaw estimate is unreliable.
+            if self.explore.get("return_home") and reached > 0:
                 self._explore_set(phase="returning")
-                self._set_nav(state="navigating", goal=[0.0, 0.0], message=done_msg + ". חוזר לנקודת המוצא...")
+                self._set_nav(state="navigating", goal=[0.0, 0.0], message=outcome.message + ". חוזר לנקודת המוצא...")
                 self._nav_blocking(seq, 0.0, 0.0, 0.0, timeout=180.0)
                 if seq != self._nav_seq:
                     return
             saved = None
+            msg = outcome.message
             if self.explore.get("save_name") is not None:
-                name = self.explore.get("save_name") or time.strftime("explore_%Y%m%d_%H%M")
-                res = self.save_map(name)
-                saved = res.get("id") if res.get("ok") else None
-            self._explore_set(active=False, phase="done", saved_as=saved)
-            self._set_nav(state="succeeded", exploring=False, goal=None, distance_remaining=None,
-                          message=done_msg + (f". נשמר בשם '{saved}'" if saved else ""))
+                if outcome.save_map:
+                    name = self.explore.get("save_name") or time.strftime("explore_%Y%m%d_%H%M")
+                    res = self.save_map(name)
+                    saved = res.get("id") if res.get("ok") else None
+                    msg += f". נשמר בשם '{saved}'" if saved else ". השמירה נכשלה"
+                else:
+                    msg += ". המפה לא נשמרה (אפשר לשמור ידנית)"
+            self._explore_set(active=False, phase="done" if outcome.ok else "failed", saved_as=saved)
+            self._set_nav(state="succeeded" if outcome.ok else "failed", exploring=False, goal=None,
+                          distance_remaining=None, message=msg)
         except Exception as exc:
             self._error(f"explore: {exc}")
             traceback.print_exc()
