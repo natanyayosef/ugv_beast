@@ -8,6 +8,9 @@ velocity commands and checks on every tick:
   * lidar obstacle in the driving lane      -> stop and say so
   * lidar lost while driving with it        -> stop and say so
   * open-ended drive with no new voice command for MAX_DRIVE_SEC -> stop and say so
+  * stuck: the motors push but the robot does not move (STUCK_SEC) or turn (TURN_STUCK_SEC) -> stop
+    and say so. Measured with the ROS map pose while ROS runs (this also catches slipping tracks), else
+    with wheel odometry once it has shown it works
   * distance reached / turn finished
 
 The operator always wins: a joystick / keyboard drive or stop in the web UI cancels voice driving
@@ -40,7 +43,16 @@ TURN_RATE = 0.6  # rad/s
 TURN_RATE_FINE = 0.3  # rad/s for the last FINE_DEG of a turn
 FINE_DEG = 20.0
 TURN_GAIN = float(os.environ.get("UGV_VOICE_TURN_GAIN", "1.0"))
+# Voice turns send this many times the normal ESP32 turn power (Z), past the shared MAX_ESP32_Z cap
+TURN_POWER = float(os.environ.get("UGV_VOICE_TURN_POWER", "2.0"))
 ROS_LEAD_SEC = 0.2  # the polled ROS pose lags: stop this much earlier
+
+STUCK_SEC = 3.0  # driving: no STUCK_MOVE_M of movement for this long = stuck
+STUCK_MOVE_M = 0.04
+TURN_STUCK_SEC = 2.5  # turning: no TURN_STUCK_DEG of rotation for this long = stuck
+TURN_STUCK_DEG = 3.0
+STUCK_SAY = "I'm stuck, so I stopped. Something is blocking me."
+TURN_STUCK_SAY = "I'm stuck and can't turn here, so I stopped."
 
 # Body in base_footprint (metres), same as the Nav2 footprint
 BODY_FRONT = 0.15
@@ -133,8 +145,10 @@ class VoiceDriver:
     # ------------------------------------------------------------------ motions
     def _new_drive(self, direction: str, meters: Optional[float], lidar: bool) -> Dict[str, Any]:
         now = time.time()
+        odom = self._odom()
         return {"kind": "drive", "direction": direction, "meters": meters, "started": now, "last_t": now,
-                "est": 0.0, "odom_start": self._odom(), "odom_alive": False, "lidar": lidar}
+                "est": 0.0, "odom_start": odom, "odom_alive": False, "lidar": lidar,
+                "prog_xy": None, "prog_odom": odom, "prog_t": now}
 
     def drive(self, direction: str, speed: Optional[str] = None, meters: Optional[float] = None) -> Dict[str, Any]:
         direction = "backward" if direction == "backward" else "forward"
@@ -176,6 +190,7 @@ class VoiceDriver:
             now = time.time()
             self.motion = {"kind": "turn", "direction": direction, "target": degrees, "started": now,
                            "last_t": now, "turned": 0.0, "est": 0.0, "rate": TURN_RATE,
+                           "prog_deg": 0.0, "prog_t": now,
                            "src": "ros" if heading is not None else "est", "heading": heading, "resume": resume}
             self._step_locked()
             say = f"Turning {direction} {int(round(degrees))} degrees"
@@ -252,6 +267,26 @@ class VoiceDriver:
             m["odom_alive"] = True  # wheel odometry works: trust it over the time estimate
         return moved if m["odom_alive"] else m["est"]
 
+    def _stuck_driving(self, m: Dict[str, Any], now: float) -> bool:
+        """True when the motors pushed for STUCK_SEC and the robot did not move STUCK_MOVE_M."""
+        xy = self._autonomy.pose_xy()
+        if xy is not None:
+            ref = m["prog_xy"]
+            if ref is None or math.hypot(xy[0] - ref[0], xy[1] - ref[1]) > STUCK_MOVE_M:
+                m["prog_xy"], m["prog_t"] = xy, now
+                return False
+            return now - m["prog_t"] > STUCK_SEC
+        if m["prog_xy"] is not None:  # ROS pose just went away: start over with the wheels
+            m["prog_xy"], m["prog_odom"], m["prog_t"] = None, self._odom(), now
+            return False
+        odom = self._odom()
+        if abs(odom - m["prog_odom"]) > 0.02:
+            m["odom_alive"] = True
+            m["prog_odom"], m["prog_t"] = odom, now
+            return False
+        # without ROS, only wheels that have shown they report movement can tell "stuck" from "no odometry"
+        return m["odom_alive"] and now - m["prog_t"] > STUCK_SEC
+
     def _tick_drive(self, m: Dict[str, Any], now: float, dt: float) -> Tuple[Optional[Tuple[float, float]], str]:
         v = SPEEDS[self.speed]
         m["est"] += v * dt
@@ -271,11 +306,13 @@ class VoiceDriver:
                 return None, "I stopped. I couldn't drive the whole distance."
         elif now - m["started"] > MAX_DRIVE_SEC:
             return None, f"I stopped after {int(MAX_DRIVE_SEC)} seconds of driving. Tell me to drive again to keep going."
+        if self._stuck_driving(m, now):
+            return None, STUCK_SAY
         return (v if direction == "forward" else -v, 0.0), NO_SPEECH
 
     def _tick_turn(self, m: Dict[str, Any], now: float, dt: float) -> Tuple[Optional[Tuple[float, float]], str]:
         sign = 1.0 if m["direction"] == "left" else -1.0  # left = counter-clockwise = +z
-        m["est"] += math.degrees(m["rate"]) * TURN_GAIN * dt
+        m["est"] += math.degrees(m["rate"]) * TURN_GAIN * TURN_POWER * dt
         lead = 0.0
         if m["src"] == "ros":
             h = self._autonomy.heading_deg()
@@ -285,7 +322,11 @@ class VoiceDriver:
             else:
                 m["turned"] += _wrap_deg(h - m["heading"]) * sign
                 m["heading"] = h
-                lead = math.degrees(m["rate"]) * ROS_LEAD_SEC
+                lead = math.degrees(m["rate"]) * TURN_POWER * ROS_LEAD_SEC
+                if m["turned"] > m["prog_deg"] + TURN_STUCK_DEG:
+                    m["prog_deg"], m["prog_t"] = m["turned"], now
+                elif now - m["prog_t"] > TURN_STUCK_SEC:
+                    return None, TURN_STUCK_SAY
         if m["src"] == "est":
             m["turned"] = m["est"]
         remaining = m["target"] - m["turned"] - lead
@@ -327,7 +368,10 @@ class VoiceDriver:
         if not self._estop.record_drive_command(VOICE_SID, True):
             self._halt_locked(stop_motors=False)
             return NO_SPEECH
-        self._rpi.send_command(cmd_vel_to_esp32(cmd[0], cmd[1]))
+        out = cmd_vel_to_esp32(cmd[0], cmd[1])
+        if m["kind"] == "turn":
+            out["Z"] = round(out["Z"] * TURN_POWER, 4)
+        self._rpi.send_command(out)
         return NO_SPEECH
 
     def _loop(self) -> None:

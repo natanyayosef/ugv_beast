@@ -120,6 +120,17 @@ class AutonomyService:
         pose = st.get("pose") or {}
         return float(pose["yaw_deg"]) if pose.get("valid") and "yaw_deg" in pose else None
 
+    def pose_xy(self, max_age: float = 0.6) -> Optional[Tuple[float, float]]:
+        """Robot position in the map frame (metres) when ROS has a fresh, valid pose."""
+        with self._lock:
+            st, ts = self._remote, self._remote_ts
+        if st is None or time.time() - ts > max_age:
+            return None
+        pose = st.get("pose") or {}
+        if not pose.get("valid") or "x" not in pose or "y" not in pose:
+            return None
+        return float(pose["x"]), float(pose["y"])
+
     # ------------------------------------------------------------------ safety
     def _on_safety_event(self, evt: Dict[str, Any]) -> None:
         if evt.get("type") == "estop_triggered" and self.connected:

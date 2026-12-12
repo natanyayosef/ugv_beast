@@ -325,7 +325,7 @@ fi
 echo ""
 log "=== Starting Autonomy Node ==="
 docker exec ${CONTAINER_NAME} mkdir -p /root/ugv_autonomy /root/ugv_maps
-for f in ugv_autonomy_node.py voxel_map.py render.py map2d.py scene3d.py explore.py nav2_params.yaml oak_ros.yaml oak_ros.launch.py; do
+for f in ugv_autonomy_node.py voxel_map.py render.py map2d.py scene3d.py explore.py nav2_params.yaml nav_to_pose_backup_first.xml oak_ros.yaml oak_ros.launch.py; do
     docker cp "${REPO_DIR}/autonomy/${f}" ${CONTAINER_NAME}:/root/ugv_autonomy/${f}
 done
 if ! docker exec ${CONTAINER_NAME} python3 -c "import numpy, cv2" 2>/dev/null; then

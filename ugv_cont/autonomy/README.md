@@ -34,6 +34,7 @@ Nav2 ─► /cmd_vel ─► ugv_web_bridge ─► web backend safety gate (E-Sto
 | `voxel_map.py` | Key packing and depth/transform helpers used by the modules above. |
 | `render.py` | Server-side fallback renderer (saved-map thumbnails, legacy JPEG views) and PGM I/O. |
 | `nav2_params.yaml` | Nav2 Humble parameters for AMCL, DWB with rotation shim, costmaps (lidar + OAK depth) and the velocity smoother. |
+| `nav_to_pose_backup_first.xml` | Nav2 behavior tree: backs up first when stuck. |
 | `oak_ros.yaml`, `oak_ros.launch.py` | OAK driver profile. Runs RGB at 640×360 and aligned depth at 15 fps, and fits on USB2. |
 
 ## How the 3D model is built
@@ -56,6 +57,14 @@ Only depth up to `UGV_DEPTH_MAX` (2.5 m) is used.
 Accepted frames are also kept as keyframes in `/root/ugv_maps/.session`. When a map is saved, a background job does two things:
 1. It registers each keyframe's lidar scan against the final map and re-fuses the model with the corrected poses.
 2. It replaces the saved scene and sets `scene_refined` in `meta.json`.
+
+## Obstacles under the lidar, and getting stuck
+
+The lidar is 17.7 cm above the floor and passes over chair bases, bags and low boxes; only the OAK sees them. The OAK is 16 cm high and looks level, and its depth starts ~0.35 m out, so the last ~0.3 m in front of the bumper is blind. A low object leaves the image just before the robot reaches it.
+
+- **Obstacle memory** (`explore.ObstacleMemory`): each camera frame's obstacles (6–45 cm high, speckles removed, not while turning) are kept in the `odom` frame. A point leaves the memory when the camera looks straight at it 3 frames in a row without seeing it, when the robot drives over it, after 15 s, or 3 m away. Exploration uses the memory instead of the latest frame. It is published as `/oak/obstacle_memory` for the local costmap (`camera_layer`) and the global costmap (`obstacle_layer`).
+- **Stuck in exploration**: no progress for 3.2 s while driving (or 2.4 s while turning) → stop, mark the spot just past the bumper as an obstacle for 30 s, reverse up to 25 cm (15 cm after a turn) while the lidar sees free space behind, and choose another direction.
+- **Stuck with Nav2** (go to a point, patrol): `nav_to_pose_backup_first.xml` backs up 20 cm, then 30 cm, before it clears the costmaps, spins or waits.
 
 ## Modes
 

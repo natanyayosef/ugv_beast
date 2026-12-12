@@ -130,22 +130,152 @@ def best_frontier(*args, **kwargs) -> Optional[Frontier]:
 # ------------------------------------------------------------------------------------------------
 # Direct reactive obstacle clearance & direction selection (body frame: +x forward, +y left)
 # ------------------------------------------------------------------------------------------------
-def denoise_oak_xy(oak_xy: Optional[np.ndarray], cell_m: float = 0.08, min_hits: int = 3) -> np.ndarray:
-    """Drops isolated 1-2 pixel stereo speckles while keeping real low obstacles (chair bases, bags)."""
-    if oak_xy is None:
-        return np.zeros((0, 2), dtype=np.float32)
-    pts = np.asarray(oak_xy, dtype=np.float32).reshape(-1, 2)
+def speckle_mask(pts_xy: np.ndarray, cell_m: float = 0.08, min_hits: int = 3) -> np.ndarray:
+    """True for points in a cell_m cell with at least min_hits points: drops isolated 1-2 pixel stereo
+    speckles while keeping real low obstacles (chair bases, bags). Points must come from ONE depth frame."""
+    pts = np.asarray(pts_xy, dtype=np.float32).reshape(-1, 2)
     if pts.shape[0] < min_hits:
-        return np.zeros((0, 2), dtype=np.float32)
-    ok = np.isfinite(pts).all(axis=1) & ((np.abs(pts[:, 0]) > 0.12) | (np.abs(pts[:, 1]) > 0.10))
-    pts = pts[ok]
-    if pts.shape[0] < min_hits:
-        return np.zeros((0, 2), dtype=np.float32)
+        return np.zeros(pts.shape[0], dtype=bool)
     gx = np.floor(pts[:, 0] / cell_m).astype(np.int64)
     gy = np.floor(pts[:, 1] / cell_m).astype(np.int64)
     keys = (gx << 20) ^ (gy & 0xFFFFF)
     _, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
-    return pts[counts[inv] >= min_hits]
+    return counts[inv] >= min_hits
+
+
+def _oak_points(oak_xy: Optional[np.ndarray]) -> np.ndarray:
+    """Camera obstacle points in the body frame, minus returns from the robot itself. They come from
+    ObstacleMemory and were already cleaned of speckles there (frame by frame)."""
+    if oak_xy is None:
+        return np.zeros((0, 2), dtype=np.float32)
+    pts = np.asarray(oak_xy, dtype=np.float32).reshape(-1, 2)
+    ok = np.isfinite(pts).all(axis=1) & ((np.abs(pts[:, 0]) > 0.12) | (np.abs(pts[:, 1]) > 0.10))
+    return pts[ok]
+
+
+# ------------------------------------------------------------------------------------------------
+# Camera obstacle memory
+# ------------------------------------------------------------------------------------------------
+# The OAK-D Lite is 16 cm above the floor and looks level, with a ~69 deg wide depth image (aligned to
+# RGB, ~42 deg tall). Stereo depth starts only ~0.35 m out (480P, no extended disparity), and the lower
+# edge of the image meets the top of a 6 cm object ~0.26 m out. So the last ~0.3 m in front of the
+# bumper is blind: a chair base or bag under the 17.7 cm lidar plane leaves the image just before the
+# robot reaches it. Using only the latest frame, the robot forgot it there and drove into it.
+CAM_SEE_MIN_M = 0.45            # from the camera: closer than this, an obstacle may be out of the image
+CAM_SEE_MAX_M = 1.6             # farther than this, stereo misses too much to prove a spot is free
+CAM_SEE_HALF_FOV = math.radians(28.0)
+
+
+class ObstacleMemory:
+    """Camera obstacles kept in the odom frame after they leave the camera view (pure numpy, no ROS).
+
+    A remembered cell is dropped when:
+      * the camera looks straight at it (well inside the view) `miss_frames` frames in a row without
+        seeing it again;
+      * the robot body drives over it;
+      * it was not seen for `ttl` seconds, or it is more than `keep_radius` from the robot.
+    Sticky cells (`inject`: a place the robot got stuck on, which the camera may not see at all) skip
+    the camera check until their own expiry.
+    """
+
+    def __init__(self, cell_m: float = 0.03, ttl: float = 15.0, miss_frames: int = 3,
+                 keep_radius: float = 3.0) -> None:
+        import threading
+        self.cell_m = cell_m
+        self.ttl = ttl
+        self.miss_frames = miss_frames
+        self.keep_radius = keep_radius
+        self._lock = threading.Lock()
+        # key -> [x, y, last_seen, misses, sticky_until]
+        self._cells: dict = {}
+
+    def _key(self, x: float, y: float) -> Tuple[int, int]:
+        return int(math.floor(x / self.cell_m)), int(math.floor(y / self.cell_m))
+
+    def __len__(self) -> int:
+        return len(self._cells)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cells.clear()
+
+    def update(self, obs_xy: np.ndarray, now: float, cam_xy: Tuple[float, float], cam_yaw: float) -> None:
+        """Adds one camera frame: `obs_xy` (odom frame) are its obstacle points, already cleaned of
+        speckles, and the camera was at `cam_xy` looking along `cam_yaw` (odom frame)."""
+        obs = np.asarray(obs_xy, dtype=np.float64).reshape(-1, 2)
+        seen = set()
+        with self._lock:
+            if obs.shape[0]:
+                keys = np.floor(obs / self.cell_m).astype(np.int64)
+                _, first = np.unique(keys, axis=0, return_index=True)
+                for i in first:
+                    k = (int(keys[i, 0]), int(keys[i, 1]))
+                    seen.add(k)
+                    c = self._cells.get(k)
+                    if c is None:
+                        self._cells[k] = [float(obs[i, 0]), float(obs[i, 1]), now, 0, 0.0]
+                    else:
+                        c[2], c[3] = now, 0
+            cx, cy = cam_xy
+            for k, c in list(self._cells.items()):
+                if k in seen or c[4] > now:
+                    continue
+                d = math.hypot(c[0] - cx, c[1] - cy)
+                rel = wrap_angle(math.atan2(c[1] - cy, c[0] - cx) - cam_yaw)
+                if CAM_SEE_MIN_M <= d <= CAM_SEE_MAX_M and abs(rel) <= CAM_SEE_HALF_FOV:
+                    c[3] += 1
+                    if c[3] >= self.miss_frames:
+                        del self._cells[k]
+
+    def inject(self, pts_xy: np.ndarray, now: float, sticky_sec: float = 30.0) -> None:
+        """Remembers points the camera cannot confirm (where the robot got stuck)."""
+        with self._lock:
+            for x, y in np.asarray(pts_xy, dtype=np.float64).reshape(-1, 2):
+                self._cells[self._key(x, y)] = [float(x), float(y), now, 0, now + sticky_sec]
+
+    def prune(self, now: float, robot_pose: Tuple[float, float, float]) -> None:
+        """Drops expired cells, far cells, and cells under the robot body (it drove over them)."""
+        rx, ry, ryaw = robot_pose
+        c_, s_ = math.cos(ryaw), math.sin(ryaw)
+        with self._lock:
+            for k, c in list(self._cells.items()):
+                dx, dy = c[0] - rx, c[1] - ry
+                if (now - c[2] > self.ttl and now > c[4]) or dx * dx + dy * dy > self.keep_radius ** 2:
+                    del self._cells[k]
+                    continue
+                bx, by = c_ * dx + s_ * dy, -s_ * dx + c_ * dy
+                if abs(bx) < ROBOT_HALF_LENGTH and abs(by) < ROBOT_HALF_WIDTH:
+                    del self._cells[k]
+
+    def points(self) -> np.ndarray:
+        """All remembered points (odom frame), shape (N, 2)."""
+        with self._lock:
+            if not self._cells:
+                return np.zeros((0, 2), dtype=np.float32)
+            return np.array([(c[0], c[1]) for c in self._cells.values()], dtype=np.float32)
+
+
+def to_body(pts_xy: np.ndarray, pose: Tuple[float, float, float]) -> np.ndarray:
+    """odom/map-frame points -> body frame of a robot at `pose` (x, y, yaw)."""
+    pts = np.asarray(pts_xy, dtype=np.float32).reshape(-1, 2)
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    dx, dy = pts[:, 0] - pose[0], pts[:, 1] - pose[1]
+    return np.stack([c * dx + s * dy, -s * dx + c * dy], axis=1).astype(np.float32)
+
+
+def to_world(pts_xy: np.ndarray, pose: Tuple[float, float, float]) -> np.ndarray:
+    """Body-frame points of a robot at `pose` -> odom/map frame."""
+    pts = np.asarray(pts_xy, dtype=np.float32).reshape(-1, 2)
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    return np.stack([pose[0] + c * pts[:, 0] - s * pts[:, 1],
+                     pose[1] + s * pts[:, 0] + c * pts[:, 1]], axis=1).astype(np.float32)
+
+
+def stuck_marker_points(lane_half_w: float = ROBOT_HALF_WIDTH) -> np.ndarray:
+    """Body-frame points across the front of the robot, just past the bumper: where it got stuck."""
+    ys = np.arange(-lane_half_w, lane_half_w + 1e-6, 0.03, dtype=np.float32)
+    xs = np.full_like(ys, ROBOT_HALF_LENGTH + 0.04)
+    return np.stack([xs, ys], axis=1)
 
 
 def front_bumper_clearance(scan_xy: np.ndarray, oak_xy: Optional[np.ndarray] = None,
@@ -163,7 +293,7 @@ def front_bumper_clearance(scan_xy: np.ndarray, oak_xy: Optional[np.ndarray] = N
             if np.any(in_lane):
                 best = min(best, float(np.min(s[in_lane, 0])) - ROBOT_HALF_LENGTH)
 
-    oak_clean = denoise_oak_xy(oak_xy)
+    oak_clean = _oak_points(oak_xy)
     if oak_clean.shape[0]:
         in_lane = (oak_clean[:, 0] > ROBOT_HALF_LENGTH - 0.02) & (np.abs(oak_clean[:, 1]) <= lane_half_w)
         xs = oak_clean[in_lane, 0]
@@ -201,7 +331,7 @@ def side_steering_bias(scan_xy: np.ndarray, oak_xy: Optional[np.ndarray] = None,
         s = np.asarray(scan_xy, dtype=np.float32).reshape(-1, 2)
         if s.shape[0]:
             parts.append(s[np.isfinite(s).all(axis=1)])
-    oak_clean = denoise_oak_xy(oak_xy)
+    oak_clean = _oak_points(oak_xy)
     if oak_clean.shape[0]:
         parts.append(oak_clean)
     if not parts:
@@ -270,7 +400,7 @@ def pick_explore_direction(
             ok = np.isfinite(s).all(axis=1) & ((np.abs(s[:, 0]) > 0.12) | (np.abs(s[:, 1]) > 0.10))
             if np.any(ok):
                 parts.append(s[ok])
-    oak_clean = denoise_oak_xy(oak_base_xy)
+    oak_clean = _oak_points(oak_base_xy)
     if oak_clean.shape[0]:
         parts.append(oak_clean)
     pts_xy = np.vstack(parts) if parts else np.zeros((0, 2), dtype=np.float32)

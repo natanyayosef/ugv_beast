@@ -15,7 +15,9 @@ What it does
     list, load, delete. A saved session is re-fused in the background with poses re-aligned to the final map.
   * Modes: mapping (slam_toolbox) <-> localization in a saved map (map_server + AMCL).
   * Navigation: Nav2 NavigateToPose / FollowWaypoints, looping patrol, cancel (E-Stop from the web UI).
-  * Obstacles: publishes /oak/obstacle_points (sparse depth cloud) for the Nav2 costmaps.
+  * Obstacles: publishes /oak/obstacle_points (sparse depth cloud) and /oak/obstacle_memory (camera
+    obstacles remembered after they leave the view, e.g. a chair base right in front of the bumper)
+    for the Nav2 costmaps.
   * Process supervision for slam_toolbox, the OAK driver, Nav2 navigation and localization.
 
 Safety: this node never talks to the motors. Nav2 publishes /cmd_vel -> ugv_web_bridge -> web backend,
@@ -48,9 +50,10 @@ import render as R  # noqa: E402
 import map2d  # noqa: E402
 import scene3d  # noqa: E402
 from voxel_map import depth_to_points, quat_to_matrix, transform_points  # noqa: E402
-from explore import (STOP_CLEARANCE_M, find_frontiers, front_bumper_clearance,  # noqa: E402
-                     corridor_free_run, pick_explore_direction, rear_bumper_clearance,
-                     side_steering_bias, summarize_exploration, wrap_angle)
+from explore import (STOP_CLEARANCE_M, ObstacleMemory, find_frontiers,  # noqa: E402
+                     front_bumper_clearance, corridor_free_run, pick_explore_direction,
+                     rear_bumper_clearance, side_steering_bias, speckle_mask, stuck_marker_points,
+                     summarize_exploration, to_body, to_world, wrap_angle)
 
 import rclpy  # noqa: E402
 from rclpy.action import ActionClient  # noqa: E402
@@ -286,8 +289,9 @@ class AutonomyNode(Node):
         self.scan_base_xy = np.zeros((0, 2), np.float32)   # robot frame, for the radar
         self.scan_map_xy = np.zeros((0, 2), np.float32)    # map frame, for overlays
         self.scan_buf: deque = deque(maxlen=20)             # (stamp sec, robot-frame xy) for keyframes
-        self.oak_obs_base_xy = np.zeros((0, 2), np.float32)  # low/front OAK obstacles in base_footprint
+        self.oak_obs_base_xy = np.zeros((0, 2), np.float32)  # remembered OAK obstacles in base_footprint
         self.oak_obs_ts = 0.0
+        self.oak_memory = ObstacleMemory()  # OAK obstacles in the odom frame, kept after they leave the view
         self._last_turn_cmd_ts = 0.0
         self.plan_xy = np.zeros((0, 2), np.float32)
         self.last_rgb: Optional[Image] = None
@@ -340,6 +344,7 @@ class AutonomyNode(Node):
 
         # publishers
         self.obstacle_pub = self.create_publisher(PointCloud2, "/oak/obstacle_points", sd)
+        self.obstacle_mem_pub = self.create_publisher(PointCloud2, "/oak/obstacle_memory", sd)
         self.initpose_pub = self.create_publisher(PoseWithCovarianceStamped, "/initialpose", 1)
         self.cmd_pub = self.create_publisher(Twist, "/cmd_vel", 1)
 
@@ -642,30 +647,61 @@ class AutonomyNode(Node):
             self.layers_version += 1
             return self._layers
 
-    def _obstacle_tick(self) -> None:
+    def _odom_pose(self):
+        """Latest odom -> base_footprint as ((x, y, yaw), stamp msg), or (None, None)."""
         try:
+            tf = self.tf_buffer.lookup_transform("odom", "base_footprint", Time())
+        except Exception:
+            return None, None
+        t = tf.transform.translation
+        return (t.x, t.y, yaw_from_quat(tf.transform.rotation)), tf.header.stamp
+
+    def _obstacle_tick(self) -> None:
+        """Camera obstacles (6-45 cm above the floor) for exploration and Nav2.
+
+        The OAK cannot see the last ~0.3 m in front of the bumper (see explore.ObstacleMemory), so each
+        frame's obstacles go into a memory in the odom frame; exploration and Nav2 use the memory, and
+        a low object stays known while the robot drives up to it."""
+        try:
+            now = time.time()
+            # During turns the yaw lags: obstacles would be smeared as ghosts onto open floor
+            steady = self.odom_ang_vel <= 0.25 and (now - self._last_turn_cmd_ts) > 0.35
             frame = self._depth_frame(step=8, max_range=3.0)
-            if frame is None:
+            if frame is not None and steady:
+                pts, _, depth_msg, _ = frame
+                fid, stamp = depth_msg.header.frame_id, depth_msg.header.stamp
+                self.obstacle_pub.publish(make_cloud(pts, fid, stamp))
+                cam = self._lookup("odom", fid, stamp)
+                base_pts = self._tf_points(pts, fid, "base_footprint", None)  # static: heights above floor
+                if cam is not None and base_pts is not None and base_pts.shape[0]:
+                    keep = ((base_pts[:, 2] >= 0.06) & (base_pts[:, 2] <= 0.45)
+                            & ((base_pts[:, 0] ** 2 + base_pts[:, 1] ** 2) <= 1.8 ** 2))
+                    odom_xy = transform_points(pts[keep], cam[0], cam[1])[:, :2]
+                    odom_xy = odom_xy[speckle_mask(base_pts[keep, :2])]
+                    fwd = cam[0][:, 2]  # optical z axis = viewing direction
+                    self.oak_memory.update(odom_xy, now, (float(cam[1][0]), float(cam[1][1])),
+                                           math.atan2(fwd[1], fwd[0]))
+            pose, pose_stamp = self._odom_pose()
+            if pose is None:
                 return
-            pts, _, depth_msg, _ = frame
-            # Static robot-internal TF (camera -> base_footprint) has zero odometry/SLAM yaw lag:
-            # keep low/mid obstacles (6-45 cm above floor, <=1.8 m) for direct 20 cm reactive avoidance.
-            base_pts = self._tf_points(pts, depth_msg.header.frame_id, "base_footprint", None)
-            if base_pts is not None and base_pts.shape[0]:
-                keep = (
-                    (base_pts[:, 2] >= 0.06)
-                    & (base_pts[:, 2] <= 0.45)
-                    & ((base_pts[:, 0] ** 2 + base_pts[:, 1] ** 2) <= 1.8 ** 2)
-                )
-                with self.lock:
-                    self.oak_obs_base_xy = base_pts[keep, :2].astype(np.float32)
-                    self.oak_obs_ts = time.time()
-            # Gate Nav2 PointCloud2 updates during turns so lagged yaw does not smear ghost obstacles
-            # onto open floor in local_costmap.
-            if self.odom_ang_vel <= 0.25 and (time.time() - self._last_turn_cmd_ts) > 0.35:
-                self.obstacle_pub.publish(make_cloud(pts, depth_msg.header.frame_id, depth_msg.header.stamp))
+            self.oak_memory.prune(now, pose)
+            base_xy = to_body(self.oak_memory.points(), pose)
+            with self.lock:
+                self.oak_obs_base_xy = base_xy
+                self.oak_obs_ts = now
+            cloud = np.zeros((base_xy.shape[0], 3), np.float32)
+            cloud[:, :2] = base_xy
+            cloud[:, 2] = 0.15  # inside the costmap's 6-45 cm obstacle band
+            self.obstacle_mem_pub.publish(make_cloud(cloud, "base_footprint", pose_stamp))
         except Exception as exc:
             self._error(f"obstacles: {exc}")
+
+    def remember_stuck_here(self) -> None:
+        """Marks the spot just past the front bumper as an obstacle for 30 s: the robot got stuck there on
+        something its sensors may not see (a cable, a door threshold, a very low box)."""
+        pose, _ = self._odom_pose()
+        if pose is not None:
+            self.oak_memory.inject(to_world(stuck_marker_points(), pose), time.time())
 
     # ---------------------------------------------------------------- supervision
     def _supervise_tick(self) -> None:
@@ -1375,6 +1411,36 @@ class AutonomyNode(Node):
             time.sleep(0.05)
         self._stop_motors(0.20)
 
+    EXPLORE_BACKOFF_M = 0.25                # how far to reverse after getting stuck
+
+    def _explore_back_off(self, seq: int, max_m: float = EXPLORE_BACKOFF_M, max_sec: float = 3.5) -> float:
+        """Reverses up to `max_m` while the lidar sees free space behind. Returns the distance reversed."""
+        start = self.robot_pose()
+        if start is None:
+            return 0.0
+        self._explore_set(phase="backing")
+        self._set_nav(state="navigating", message="נתקע - נוסע אחורה כדי למצוא דרך אחרת...")
+        t0 = last_move_t = time.time()
+        moved = best = 0.0
+        while seq == self._nav_seq and time.time() - t0 < max_sec:
+            scan_xy, _, scan_age = self._live_obstacles_base()
+            if scan_age is None or scan_age > 1.2 or rear_bumper_clearance(scan_xy) <= 0.10:
+                break
+            pose = self.robot_pose()
+            if pose is not None:
+                moved = math.hypot(pose[0] - start[0], pose[1] - start[1])
+                if moved >= max_m:
+                    break
+                if moved > best + 0.02:
+                    best, last_move_t = moved, time.time()
+            if time.time() - last_move_t > 1.5:
+                log("explore: cannot back off either")
+                break  # stuck backwards too: stop instead of pushing
+            self._send_vel(-self.EXPLORE_SLOW_MPS, 0.0)
+            time.sleep(0.05)
+        self._stop_motors(0.25)
+        return moved
+
     def _explore_turn_to(self, seq: int, target_yaw: float, max_sec: float = 7.5) -> bool:
         """Turns gently in place toward `target_yaw` without overshooting. Returns False if canceled."""
         pose = self.robot_pose()
@@ -1387,6 +1453,7 @@ class AutonomyNode(Node):
         t0 = time.time()
         last_yaw = pose[2]
         last_move_t = t0
+        stalled = False
         while seq == self._nav_seq and time.time() < self.explore["deadline"] and (time.time() - t0) < max_sec:
             pose = self.robot_pose()
             if pose is None:
@@ -1398,12 +1465,15 @@ class AutonomyNode(Node):
                 last_yaw = pose[2]
                 last_move_t = time.time()
             elif (time.time() - last_move_t) > 2.4:
-                # Tracks stalled during turn
+                stalled = True  # tracks push but the robot does not turn
                 break
             rate = self.EXPLORE_TURN_FINE_RADS if abs(err) < math.radians(25.0) else self.EXPLORE_TURN_RADS
             self._send_vel(0.0, rate if err > 0.0 else -rate)
             time.sleep(0.05)
         self._stop_motors(0.25)  # let rf2o, SLAM and OAK settle on the new heading
+        if stalled and seq == self._nav_seq:
+            log("explore: stuck while turning - backing off")
+            self._explore_back_off(seq, max_m=0.15)
         return seq == self._nav_seq
 
     def _explore_cruise_leg(self, seq: int, goal_xy: Tuple[float, float],
@@ -1447,15 +1517,12 @@ class AutonomyNode(Node):
                 return "reached", traveled
 
             if (time.time() - last_prog_t) > 3.2:
-                # Physically snagged even though sensors looked clear -> stop & back off gently
+                # Stuck: the tracks push but the robot does not move, on something the sensors did not
+                # see. Stop, remember the spot as an obstacle, and reverse to look for another way.
                 self._stop_motors(0.15)
-                if rear_bumper_clearance(scan_xy) > 0.20:
-                    for _ in range(10):
-                        if seq != self._nav_seq:
-                            break
-                        self._send_vel(-self.EXPLORE_SLOW_MPS, 0.0)
-                        time.sleep(0.05)
-                    self._stop_motors(0.20)
+                log(f"explore: stuck at ({x:.2f},{y:.2f}) - stopping and backing off")
+                self.remember_stuck_here()
+                self._explore_back_off(seq)
                 return "jammed", traveled
 
             yaw_err = wrap_angle(math.atan2(gy - y, gx - x) - yaw)
@@ -1560,6 +1627,8 @@ class AutonomyNode(Node):
                 if reason == "canceled" or seq != self._nav_seq:
                     return
 
+                if reason == "jammed":
+                    avoid_headings.append(choice.target_yaw)
                 if traveled >= 0.25 or reason == "reached":
                     with self.lock:
                         self.explore["reached"] += 1

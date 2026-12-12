@@ -70,6 +70,9 @@ bt_navigator:
     odom_topic: /odom
     bt_loop_duration: 10
     default_server_timeout: 20
+    # Backs up first when stuck (Nav2's default backs up only as its 4th recovery). start_ros.sh copies
+    # this folder to /root/ugv_autonomy in the container.
+    default_nav_to_pose_bt_xml: "/root/ugv_autonomy/nav_to_pose_backup_first.xml"
 
 controller_server:
   ros__parameters:
@@ -153,11 +156,15 @@ local_costmap:
           obstacle_max_range: 5.0
           obstacle_min_range: 0.0
       # OAK-D Lite depth (published by ugv_autonomy_node only when not spinning fast).
+      # oak: the latest frame, marks and clears. It cannot see the last ~0.3 m in front of the bumper,
+      # and its rays toward farther points cleared a low object there, right before the robot hit it.
+      # oak_memory: the node's memory of camera obstacles (explore.ObstacleMemory), marks only, so an
+      # obstacle stays while it is in that blind zone. A spot the camera sees free leaves the memory.
       camera_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
         footprint_clearing_enabled: true
-        observation_sources: oak
+        observation_sources: oak oak_memory
         oak:
           topic: /oak/obstacle_points
           data_type: "PointCloud2"
@@ -169,6 +176,17 @@ local_costmap:
           raytrace_min_range: 0.2
           obstacle_max_range: 1.8
           obstacle_min_range: 0.22
+          observation_persistence: 0.0
+          expected_update_rate: 0.0
+        oak_memory:
+          topic: /oak/obstacle_memory
+          data_type: "PointCloud2"
+          min_obstacle_height: 0.06
+          max_obstacle_height: 0.45
+          clearing: false
+          marking: true
+          obstacle_max_range: 3.0
+          obstacle_min_range: 0.0
           observation_persistence: 0.0
           expected_update_rate: 0.0
       inflation_layer:
@@ -189,9 +207,12 @@ global_costmap:
       resolution: 0.05
       track_unknown_space: true
       # Global planning uses the SLAM/static map + 360-deg lidar (which clears all directions on every
-      # scan). Keeping the narrow-FOV camera_layer out of global_costmap stops persistent ghost bubbles
-      # on open floor from making the global path jump left/right every second; local_costmap still
-      # avoids low camera-only obstacles.
+      # scan). The raw camera cloud stays out of global_costmap: its ghost bubbles on open floor made the
+      # global path jump left/right every second. The camera MEMORY is in obstacle_layer next to the
+      # lidar: each update the lidar clears and the memory marks again, so the costmap holds exactly
+      # what the memory holds (denoised, gated in turns, dropped when the camera sees the spot free).
+      # Without it the plan went straight through a chair base the lidar passes over, and the robot
+      # stopped in front of it again after every recovery.
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
@@ -200,7 +221,7 @@ global_costmap:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
         footprint_clearing_enabled: true
-        observation_sources: scan
+        observation_sources: scan oak_memory
         scan:
           topic: /scan
           data_type: "LaserScan"
@@ -211,6 +232,17 @@ global_costmap:
           raytrace_min_range: 0.0
           obstacle_max_range: 5.0
           obstacle_min_range: 0.0
+        oak_memory:
+          topic: /oak/obstacle_memory
+          data_type: "PointCloud2"
+          min_obstacle_height: 0.06
+          max_obstacle_height: 0.45
+          clearing: false
+          marking: true
+          obstacle_max_range: 3.0
+          obstacle_min_range: 0.0
+          observation_persistence: 0.0
+          expected_update_rate: 0.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 6.0
