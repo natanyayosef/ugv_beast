@@ -1,5 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Compass, Cpu, Film, Gamepad2, Video, type LucideIcon } from 'lucide-react';
+import { apiClient } from '../../services/apiClient';
+import { useAutonomyStore } from '../../stores/autonomyStore';
 import { uiStore, useUiStore } from '../../stores/uiStore';
 import type { RouteId } from '../../types/robot';
 
@@ -18,6 +20,24 @@ const NAV_ITEMS: Array<{
 
 export const SideNav: React.FC = () => {
   const { route } = useUiStore();
+  const { status: autoStatus } = useAutonomyStore();
+  const autonomous = autoStatus.mode === 'autonomous';
+  const [stopping, setStopping] = useState(false);
+
+  const stopAutonomy = async () => {
+    setStopping(true);
+    try {
+      const res = await apiClient.autonomyAction({ action: 'cancel' });
+      uiStore.addToast({
+        kind: res.ok ? 'success' : 'warning',
+        message: res.ok ? 'הניווט האוטונומי נעצר — שליטה ידנית' : res.message,
+      });
+    } catch (e) {
+      uiStore.addToast({ kind: 'danger', message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setStopping(false);
+    }
+  };
 
   return (
     <nav className="side-nav" aria-label="ניווט ראשי">
@@ -40,7 +60,7 @@ export const SideNav: React.FC = () => {
         })}
       </ul>
 
-      {/* Quick Manual / Future Autonomous Mode Box (Bottom of Right Sidebar per UI §4.1) */}
+      {/* Operation mode: reflects whether Nav2 is driving (exploration / goal / patrol) */}
       <div
         className="card card--compact card--elevated side-nav__footer-label"
         style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
@@ -49,23 +69,39 @@ export const SideNav: React.FC = () => {
           מצב הפעלה
         </span>
         <div className="segmented segmented--full">
-          <button type="button" className="segmented__btn segmented__btn--active">
-            ידני פעיל
+          <button
+            type="button"
+            className={`segmented__btn${autonomous ? '' : ' segmented__btn--active'}`}
+            aria-pressed={!autonomous}
+            disabled={stopping}
+            title={autonomous ? 'עצירת הניווט האוטונומי וחזרה לשליטה ידנית' : 'השליטה הידנית פעילה'}
+            onClick={autonomous ? stopAutonomy : undefined}
+          >
+            ידני
           </button>
           <button
             type="button"
-            className="segmented__btn"
+            className={`segmented__btn${autonomous ? ' segmented__btn--active' : ''}`}
+            aria-pressed={autonomous}
+            title={autonomous ? autoStatus.status_label : 'הפעלת משימה אוטונומית ממסך המפה'}
             onClick={() => {
               uiStore.navigate('map');
-              uiStore.addToast({
-                kind: 'info',
-                message: 'מצב אוטונומי שמור לחיבור עתידי — השליטה הידנית פעילה.',
-              });
+              if (!autonomous) {
+                uiStore.addToast({
+                  kind: 'info',
+                  message: 'בחר משימה אוטונומית: חקירה אוטומטית, נסיעה ליעד או סיור בין נקודות.',
+                });
+              }
             }}
           >
-            אוטו&apos; (עתידי)
+            אוטונומי
           </button>
         </div>
+        {autonomous && (
+          <span className="type-caption" style={{ color: 'var(--sys-action)' }}>
+            {autoStatus.status_label}
+          </span>
+        )}
       </div>
     </nav>
   );

@@ -365,7 +365,7 @@ export const ControlPage: React.FC = () => {
                 }}
               >
                 <span className="type-caption" style={{ fontWeight: 600 }}>
-                  מפת ניווט (עתידי)
+                  מפת ניווט
                 </span>
                 <span className="type-caption" style={{ color: 'var(--sys-action)' }}>
                   למסך מפה ←
@@ -580,7 +580,7 @@ export const ControlPage: React.FC = () => {
                     style={{ justifyContent: 'space-between' }}
                     onClick={() => uiStore.navigate('map')}
                   >
-                    <span>עבור למפה ואוטונומיה (עתידי)</span>
+                    <span>עבור למפה ואוטונומיה</span>
                     <ArrowLeft size={17} strokeWidth={1.75} />
                   </button>
                 </>

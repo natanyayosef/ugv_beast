@@ -68,6 +68,7 @@ from sensor_fusion import (
     ThermalThresholds,
 )
 from stream_puller import MjpegStreamPuller, ThermalMatrixPuller
+from voice_assistant import VoiceAssistant
 
 
 def load_calibration(path: Path) -> Dict[str, Any]:
@@ -185,7 +186,13 @@ class OffboardAiWorker:
             logger=False,
             engineio_logger=False,
         )
+        # English voice assistant: models on the GPU only while voice mode is enabled in the web UI
+        self.voice = VoiceAssistant(emit=self._safe_emit, call=self.sio.call, cfg=calib_data.get("voice"))
         self._register_socket_handlers()
+
+    def _safe_emit(self, event: str, payload: Any) -> None:
+        if self.sio.connected:
+            self.sio.emit(event, payload)
 
     @staticmethod
     def _detect_device_label() -> str:
@@ -379,6 +386,7 @@ class OffboardAiWorker:
                     self._apply_ai_status(ack)
             except Exception:
                 pass
+            self.voice.announce()
 
             if self.initial_camera in ("top", "bottom"):
                 self.sio.emit("ai_camera_select", {"ai_camera": self.initial_camera})
@@ -388,7 +396,17 @@ class OffboardAiWorker:
         def disconnect() -> None:
             print("[AI Service] Disconnected from robot — returning to standby.")
             self._set_active_camera("off")
+            threading.Thread(target=self.voice.unload, daemon=True).start()
             self._wake_event.set()
+
+        @self.sio.on("voice_status")
+        def on_voice_status(data: Any) -> None:
+            if isinstance(data, dict):
+                self.voice.apply_settings(data)
+
+        @self.sio.on("voice_listen")
+        def on_voice_listen(_data: Any = None) -> None:
+            self.voice.listen()
 
         @self.sio.on("ai_status")
         def on_ai_status(data: Any) -> None:
@@ -398,6 +416,8 @@ class OffboardAiWorker:
         @self.sio.on("snapshot")
         def on_snapshot(data: Any) -> None:
             if isinstance(data, dict):
+                if isinstance(data.get("voice"), dict):
+                    self.voice.apply_settings(data["voice"])
                 if isinstance(data.get("ai"), dict):
                     self._apply_ai_status(data["ai"])
                 elif isinstance(data.get("cameras"), dict):
@@ -481,6 +501,7 @@ class OffboardAiWorker:
             except Exception:
                 pass
         self._unload_model()
+        self.voice.unload()
         if self._http_server is not None:
             try:
                 self._http_server.shutdown()

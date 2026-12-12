@@ -6,6 +6,7 @@ import {
   BatteryLow,
   BatteryWarning,
   CheckCircle2,
+  Compass,
   Cpu,
   Moon,
   OctagonAlert,
@@ -17,12 +18,16 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { wsClient } from '../../services/wsClient';
+import { useAutonomyStore } from '../../stores/autonomyStore';
 import { useTelemetryStore } from '../../stores/telemetryStore';
 import { uiStore, useUiStore } from '../../stores/uiStore';
+import { VoiceTalkButton } from '../voice/VoicePanel';
 
 export const TopStatusBar: React.FC = () => {
   const { wsConnected, telemetry, estop } = useTelemetryStore();
   const { theme } = useUiStore();
+  const { status: autoStatus } = useAutonomyStore();
+  const autonomous = autoStatus.mode === 'autonomous';
 
   const bat = telemetry.battery;
   const BatteryIcon =
@@ -82,10 +87,17 @@ export const TopStatusBar: React.FC = () => {
           </span>
         )}
 
-        <span className="badge badge--neutral hide-mobile" title="מצב אוטונומי שמור לחיבור עתידי">
-          <ShieldCheck size={14} strokeWidth={1.75} />
-          <span>מצב: ידני</span>
-        </span>
+        {autonomous ? (
+          <span className="badge badge--action hide-mobile" title={autoStatus.status_label}>
+            <Compass size={14} strokeWidth={1.75} />
+            <span>מצב: אוטונומי</span>
+          </span>
+        ) : (
+          <span className="badge badge--neutral hide-mobile" title="השליטה הידנית פעילה">
+            <ShieldCheck size={14} strokeWidth={1.75} />
+            <span>מצב: ידני</span>
+          </span>
+        )}
       </div>
 
       {/* Center: 3 Live Tabular Telemetry Pills (<bdi> isolated) */}
@@ -123,6 +135,8 @@ export const TopStatusBar: React.FC = () => {
 
       {/* End (Left in RTL — Spatially isolated per Fitts's Law): Theme Switch + Global E-Stop */}
       <div className="topbar-group">
+        <VoiceTalkButton />
+
         <button
           type="button"
           className="btn btn--secondary btn--icon"

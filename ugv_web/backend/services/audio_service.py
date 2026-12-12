@@ -170,6 +170,23 @@ class AudioService:
         threading.Thread(target=_worker, daemon=True, name="ugv-tts").start()
         return {"ok": True, "text": cleaned, "audio_available": self.audio_available}
 
+    def play_wav_bytes(self, wav: bytes, fallback_text: str = "") -> Dict[str, Any]:
+        """Plays a WAV clip (e.g. the voice assistant's reply synthesized on the PC) on the robot speaker.
+        Uses a pygame Sound so it does not interrupt a music file; falls back to espeak with fallback_text."""
+        if wav and self.audio_available and self._pygame is not None:
+            try:
+                import io
+                with self._lock:
+                    snd = self._pygame.mixer.Sound(file=io.BytesIO(wav))
+                    snd.set_volume(self.volume)
+                    snd.play()
+                return {"ok": True, "played": "wav"}
+            except Exception:
+                pass
+        if fallback_text:
+            return self.speak(fallback_text[:300])
+        return {"ok": False, "played": None}
+
     def get_status(self) -> Dict[str, Any]:
         is_busy = False
         if self.audio_available and self._pygame is not None:

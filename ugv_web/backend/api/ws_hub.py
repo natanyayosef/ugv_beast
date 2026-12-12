@@ -46,6 +46,7 @@ def register_ws_handlers(socketio: SocketIO) -> None:
             "autonomy": registry.autonomy.get_status(),
             "audio": registry.audio.get_status(),
             "ros": registry.ros.get_status(),
+            "voice": registry.voice.get_status(),
         }
 
     def _telemetry_broadcast_loop() -> None:
@@ -85,9 +86,11 @@ def register_ws_handlers(socketio: SocketIO) -> None:
         sid = getattr(request, "sid", "")
         registry.estop.handle_client_disconnect(sid)
         if registry.detections.handle_disconnect(sid):
+            registry.voice.worker_disconnected()
             socketio.emit("ai_status", _build_ai_status_packet())
             socketio.emit("ai_detections", empty_detections_payload(registry.detections.ai_camera))
             socketio.emit("cameras_updated", _build_cameras_with_ai())
+            socketio.emit("voice_status", registry.voice.get_status())
 
     @socketio.on("drive")
     def handle_drive(payload: Any):
@@ -218,6 +221,7 @@ def register_ws_handlers(socketio: SocketIO) -> None:
         ai_pkt = _build_ai_status_packet()
         socketio.emit("ai_status", ai_pkt)
         socketio.emit("cameras_updated", _build_cameras_with_ai())
+        socketio.emit("voice_status", registry.voice.get_status())
         return ai_pkt
 
     @socketio.on("ai_worker_state")
@@ -232,6 +236,74 @@ def register_ws_handlers(socketio: SocketIO) -> None:
         ai_pkt = _build_ai_status_packet()
         socketio.emit("ai_status", ai_pkt)
         return ai_pkt
+
+    # ------------------------------------------------------------------
+    # English voice assistant (spec: ugv_ai_worker/VOICE_COMMANDS.md)
+    # ------------------------------------------------------------------
+    def _voice_emit(event: str, payload: Any) -> None:
+        if event == "lights_changed":
+            socketio.emit("snapshot", _build_full_snapshot())
+        else:
+            socketio.emit(event, payload)
+
+    @socketio.on("voice_settings_set")
+    def handle_voice_settings_set(payload: Any = None):
+        data = payload if isinstance(payload, dict) else {}
+        status = registry.voice.update_settings(data)
+        socketio.emit("voice_status", status)
+        return status
+
+    @socketio.on("voice_listen")
+    def handle_voice_listen(_payload: Any = None):
+        status = registry.voice.get_status()
+        if not status["enabled"]:
+            return {"ok": False, "message": "המצב הקולי כבוי"}
+        if not status["worker_connected"]:
+            return {"ok": False, "message": "שירות ה-AI במחשב אינו מחובר"}
+        if status["state"] != "ready":
+            return {"ok": False, "message": "השירות הקולי עדיין לא מוכן"}
+        socketio.emit("voice_listen", {"ts": time.time()})
+        return {"ok": True}
+
+    @socketio.on("voice_state")
+    def handle_voice_state(payload: Any = None):
+        data = payload if isinstance(payload, dict) else {}
+        status = registry.voice.set_worker_state(
+            str(data.get("state") or "error"), str(data.get("detail") or ""), data.get("transcript")
+        )
+        socketio.emit("voice_status", status)
+        return status
+
+    @socketio.on("voice_command")
+    def handle_voice_command(payload: Any = None):
+        data = payload if isinstance(payload, dict) else {}
+        result = registry.voice.execute(str(data.get("tool") or ""), data.get("args"), _voice_emit)
+        print(f"[UGV Voice] '{data.get('transcript', '')}' -> {data.get('tool')} {data.get('args')} -> {result}")
+        return result
+
+    @socketio.on("voice_reply_push")
+    def handle_voice_reply_push(payload: Any = None):
+        data = payload if isinstance(payload, dict) else {}
+        text = str(data.get("text") or "")[:300]
+        transcript = str(data.get("transcript") or "")[:300]
+        wav_b64 = data.get("wav_b64") if isinstance(data.get("wav_b64"), str) else ""
+        registry.voice.record_reply(text, transcript)
+        settings = registry.voice.get_status()
+        if not settings["mute_robot"]:
+            wav = b""
+            if wav_b64:
+                import base64
+                try:
+                    wav = base64.b64decode(wav_b64)
+                except Exception:
+                    wav = b""
+            registry.audio.play_wav_bytes(wav, fallback_text=text)
+        reply: Dict[str, Any] = {"text": text, "transcript": transcript, "ts": time.time()}
+        if not settings["mute_browser"] and wav_b64:
+            reply["wav_b64"] = wav_b64
+        socketio.emit("voice_reply", reply, include_self=False)
+        socketio.emit("voice_status", settings)
+        return {"ok": True}
 
     @socketio.on("ai_detections_push")
     def handle_ai_detections_push(payload: Any):

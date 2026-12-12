@@ -36,3 +36,4 @@ node_modules/
 ugv_web/backend/.cache/
 ugv_ai_worker/.cache/
 ugv_ai_worker/models/*.pt
+ugv_ai_worker/models/piper/
