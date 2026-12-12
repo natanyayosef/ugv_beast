@@ -1,3 +1,4 @@
+import { RosStartButton } from '../components/controls/RosStartButton';
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
@@ -252,6 +253,7 @@ export const SystemPage: React.FC = () => {
               <span>בדוק חיבור סריאלי</span>
             </button>
           </div>
+          <RosStartButton rosConnected={!!autoStatus.connected} compact />
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
             <div className="card card--compact card--elevated" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>

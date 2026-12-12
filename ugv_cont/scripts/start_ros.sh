@@ -340,7 +340,9 @@ fi
 if ! docker exec ${CONTAINER_NAME} bash -c "source /opt/ros/humble/setup.bash && source /root/ugv_ws/install/setup.bash && ros2 pkg prefix depthai_ros_driver" > /dev/null 2>&1; then
     log_warn "depthai_ros_driver not found in the container - 3D model / OAK via ROS will not work"
 fi
-docker exec -d ${CONTAINER_NAME} /bin/bash -c "
+# TZ: map names and dates (meta.json, autosave) in the robot's local time instead of the container's UTC
+HOST_TZ=$(cat /etc/timezone 2>/dev/null || echo UTC)
+docker exec -d -e TZ="${HOST_TZ}" ${CONTAINER_NAME} /bin/bash -c "
 source /opt/ros/humble/setup.bash && \
 source /root/ugv_ws/install/setup.bash && \
 cd /root/ugv_autonomy && \

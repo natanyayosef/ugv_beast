@@ -27,6 +27,7 @@ import {
   Video,
 } from 'lucide-react';
 import { CameraViewport } from '../components/cameras/CameraViewport';
+import { RosStartButton } from '../components/controls/RosStartButton';
 import { TurnScaleSlider } from '../components/controls/TurnScaleSlider';
 import { VirtualJoystick } from '../components/controls/VirtualJoystick';
 import { wsClient } from '../services/wsClient';
@@ -199,7 +200,8 @@ export const MapAutonomyPage: React.FC = () => {
         <div className="alert-banner alert-banner--info" style={{ borderRadius: 'var(--ref-radius-md)' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <Info size={20} strokeWidth={1.75} />
-            <span>{status.notice || 'מתחבר למערכת המיפוי...'}</span>
+            <span style={{ flex: 1 }}>{status.notice || 'מתחבר למערכת המיפוי...'}</span>
+            <RosStartButton rosConnected={false} />
           </div>
         </div>
       )}

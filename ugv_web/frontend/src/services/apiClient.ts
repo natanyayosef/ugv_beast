@@ -24,7 +24,19 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export interface RosLaunchStatus {
+  state: 'idle' | 'running' | 'done' | 'failed';
+  message: string;
+  started_at: number | null;
+  finished_at: number | null;
+  log: string[];
+}
+
 export const apiClient = {
+  /** Runs ugv_cont/start_ros.sh on the robot (restarts the ROS container, ~45 s) */
+  startRos: () => requestJson<{ ok: boolean; message: string }>('/api/system/ros/start', { method: 'POST' }),
+  rosLaunchStatus: () => requestJson<RosLaunchStatus>('/api/system/ros/status'),
+
   /** Mapping / navigation commands, executed by ugv_autonomy_node on the robot */
   autonomyAction: (body: { action: string } & Record<string, unknown>) =>
     requestJson<{ ok: boolean; message: string; id?: string }>('/api/autonomy/action', {

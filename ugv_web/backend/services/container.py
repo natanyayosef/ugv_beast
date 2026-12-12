@@ -6,6 +6,7 @@ from services.detection_hub import DetectionHub
 from services.discovery_beacon import DiscoveryBeacon
 from services.estop_service import EStopService
 from services.ros_link import RosLink
+from services.ros_launcher import RosLauncher
 from services.rpi_bridge import RpiBridge
 from services.voice_hub import VoiceHub
 
@@ -20,6 +21,7 @@ class ServiceRegistry:
         self.estop = EStopService(self.rpi, lambda: self.cameras)
         # Sole-owner link: ESP32 feedback -> ROS2, ROS2 cmd_vel -> ESP32 (through the E-Stop / manual-override gate)
         self.ros = RosLink(self.rpi, self.estop)
+        self.ros_launcher = RosLauncher()
         # Mapping / 3D / Nav2 gateway to ugv_autonomy_node (cancels navigation on E-Stop)
         self.autonomy = AutonomyService(self.ros, self.estop)
         # Bottom camera: while ROS runs the OAK driver, frames come from ROS instead of direct depthai

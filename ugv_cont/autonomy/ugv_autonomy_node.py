@@ -312,6 +312,8 @@ class AutonomyNode(Node):
         self.explore: Dict[str, Any] = {"active": False, "started": None, "deadline": None, "reached": 0,
                                         "failed": 0, "frontiers": None, "phase": "", "saved_as": None}
         self._last_mapping_save = 0.0  # time of the last save made while in mapping mode
+        self._mapping_travel = 0.0     # metres driven in the current mapping session (for autosave)
+        self._odom_last: Optional[Tuple[float, float]] = None
 
         # TF
         self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=15))
@@ -397,6 +399,12 @@ class AutonomyNode(Node):
     def _on_odom(self, msg: Odometry) -> None:
         self._seen("odom")
         self.odom_ang_vel = abs(msg.twist.twist.angular.z)
+        x, y = msg.pose.pose.position.x, msg.pose.pose.position.y
+        if self._odom_last is not None and math.isfinite(x) and math.isfinite(y):
+            step = math.hypot(x - self._odom_last[0], y - self._odom_last[1])
+            if step < 0.5:  # ignore odometry resets / jumps
+                self._mapping_travel += step
+        self._odom_last = (x, y)
 
     def _on_rgb(self, msg: Image) -> None:
         self._seen("oak_rgb")
@@ -701,8 +709,8 @@ class AutonomyNode(Node):
             return None
         data, info = grid
         area = float(np.count_nonzero((data >= 0) & (data < 50))) * info.resolution ** 2
-        if area < 1.0 or time.time() - self._last_mapping_save < 15.0:
-            return None  # too small to matter, or just saved by the user
+        if area < 1.0 or self._mapping_travel < 1.0 or time.time() - self._last_mapping_save < 15.0:
+            return None  # nothing mapped beyond the first scans (robot barely moved), or just saved
         name = time.strftime("שמירה אוטומטית %d.%m %H:%M")
         try:
             res = self.save_map(name)
@@ -741,6 +749,8 @@ class AutonomyNode(Node):
             self.active_map = None
             self.waypoints = []
             self.last_integrated_pose = None
+            if fresh:
+                self._mapping_travel = 0.0
         if fresh:
             self._reset_scene()
             with self._layers_lock:
@@ -1618,6 +1628,9 @@ class AutonomyNode(Node):
         f = lambda k, d=0.0: float(body.get(k, d))  # noqa: E731
         if a == "start_mapping":
             return self.start_mapping(bool(body.get("reset", True)))
+        if a == "autosave":  # before the web UI restarts ROS
+            saved = self._autosave_mapping()
+            return {"ok": True, "saved": saved, "message": f"נשמר בשם '{saved}'" if saved else "אין מה לשמור"}
         if a == "save_map":
             return self.save_map(str(body.get("name", "")))
         if a == "load_map":

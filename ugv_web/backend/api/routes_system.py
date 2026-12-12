@@ -19,6 +19,18 @@ def get_system_status():
     })
 
 
+@system_bp.post("/ros/start")
+def start_ros():
+    """Runs ugv_cont/start_ros.sh (restarts the ROS container). Progress: GET /api/system/ros/status."""
+    res = registry.ros_launcher.start()
+    return jsonify(res), (200 if res.get("ok") else 409)
+
+
+@system_bp.get("/ros/status")
+def ros_launch_status():
+    return jsonify(registry.ros_launcher.get_status())
+
+
 @system_bp.post("/serial/reconnect")
 def reconnect_serial():
     connected = registry.rpi.reconnect_serial()
