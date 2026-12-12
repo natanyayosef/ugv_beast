@@ -61,8 +61,10 @@ ekf_filter_node:
 
         odom0_relative: true  # Start from zero
 
-        # Rejection thresholds - reject outliers
-        odom0_pose_rejection_threshold: 5.0
+        # NO pose rejection threshold. rf2o is the only input (the IMU is dead), so rejecting it
+        # leaves the EKF integrating its own yaw-rate state forever: measured 2026-12-12, the
+        # EKF spun at ~450 deg/s with the robot standing still while rf2o was correct
+        # (-352 deg for a ~360 deg turn). With no rejection the EKF always tracks rf2o.
 
         # ===========================================
         # PROCESS NOISE - Tuned for indoor robot

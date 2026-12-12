@@ -45,6 +45,22 @@ type Listener<T> = (data: T) => void;
 /** Touch gimbal controls (phone): step per arrow-pad tick, in degrees. Was 6°/5° (30% slower). */
 export const TOUCH_GIMBAL_STEP = { pan: 4.2, tilt: 3.5 };
 
+/** Turn-power slider (fraction of full turn rate applied to omega). Persisted per browser. */
+export const TURN_SCALE_MIN = 0.05;
+export const TURN_SCALE_MAX = 1;
+const TURN_SCALE_DEFAULT = 0.3;
+const TURN_SCALE_KEY = 'ugv.turnScale';
+
+function loadTurnScale(): number {
+  try {
+    const v = Number(window.localStorage.getItem(TURN_SCALE_KEY));
+    if (Number.isFinite(v) && v >= TURN_SCALE_MIN && v <= TURN_SCALE_MAX) return v;
+  } catch {
+    /* storage unavailable */
+  }
+  return TURN_SCALE_DEFAULT;
+}
+
 class RobotWsClient {
   private socket: Socket | null = null;
   private driveInterval: number | null = null;
@@ -53,6 +69,7 @@ class RobotWsClient {
   private lastDriveSentAt = 0;
   private lastGimbalSentAt = 0;
   private wasDrivingBeforeBlur = false;
+  private turnScale = typeof window !== 'undefined' ? loadTurnScale() : TURN_SCALE_DEFAULT;
 
   public connected = false;
   public lastSeenTime: string | null = null;
@@ -217,7 +234,7 @@ class RobotWsClient {
   private emitDriveNow(): void {
     if (!this.socket || !this.connected) return;
     this.lastDriveSentAt = performance.now();
-    this.socket.emit('drive', { vx: this.activeVx, omega: this.activeOmega });
+    this.socket.emit('drive', { vx: this.activeVx, omega: this.activeOmega * this.turnScale });
   }
 
   private stopDriveLoop(emitStop: boolean): void {
@@ -244,6 +261,20 @@ class RobotWsClient {
 
   clearEStop(): void {
     this.socket?.emit('estop_clear');
+  }
+
+  getTurnScale(): number {
+    return this.turnScale;
+  }
+
+  setTurnScale(scale: number): number {
+    this.turnScale = Math.max(TURN_SCALE_MIN, Math.min(TURN_SCALE_MAX, scale));
+    try {
+      window.localStorage.setItem(TURN_SCALE_KEY, String(this.turnScale));
+    } catch {
+      /* storage unavailable */
+    }
+    return this.turnScale;
   }
 
   setSpeedMode(mode: SpeedMode): void {

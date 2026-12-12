@@ -27,6 +27,7 @@ import {
 import { DriveHudOverlay } from '../components/layout/DriveHudOverlay';
 import { apiClient } from '../services/apiClient';
 import { TOUCH_GIMBAL_STEP, wsClient } from '../services/wsClient';
+import { TurnScaleSlider } from '../components/controls/TurnScaleSlider';
 import { cameraStore, useCameraStore } from '../stores/cameraStore';
 import { useTelemetryStore } from '../stores/telemetryStore';
 import { uiStore, useUiStore } from '../stores/uiStore';
@@ -142,6 +143,7 @@ export const ControlPage: React.FC = () => {
   const handleSpeedMode = (mode: SpeedMode) => {
     wsClient.setSpeedMode(mode);
   };
+
 
   const handleFullscreen = () => {
     if (!stageRef.current) return;
@@ -442,6 +444,8 @@ export const ControlPage: React.FC = () => {
                 ))}
               </div>
             </div>
+
+            <TurnScaleSlider id="turn-scale-range" />
           </section>
 
           {/* Mobile Progressive Disclosure Toggle / Bottom Sheet Header */}

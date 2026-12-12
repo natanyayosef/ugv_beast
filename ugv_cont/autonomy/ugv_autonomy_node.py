@@ -115,6 +115,16 @@ def safe_name(name: str) -> str:
     return name[:60]
 
 
+def ascii_id(name: str) -> str:
+    """Folder id for a new map: ASCII only. A non-ASCII path is mangled on its way through
+    `ros2 launch ... map:=<path>` (u05D7u05D3...), so map_server could not load maps with Hebrew names."""
+    name = (name or "").strip()
+    sid = re.sub(r"[^A-Za-z0-9_\-]+", "_", name).strip("_")[:60]
+    if not name.isascii() or sum(ch.isalnum() for ch in sid) < 2:
+        sid = time.strftime("map_%Y%m%d_%H%M%S")
+    return sid
+
+
 def _stamp_sec(stamp) -> float:
     return float(stamp.sec) + float(stamp.nanosec) * 1e-9
 
@@ -301,6 +311,7 @@ class AutonomyNode(Node):
         # autonomous exploration (frontier-based) state
         self.explore: Dict[str, Any] = {"active": False, "started": None, "deadline": None, "reached": 0,
                                         "failed": 0, "frontiers": None, "phase": "", "saved_as": None}
+        self._last_mapping_save = 0.0  # time of the last save made while in mapping mode
 
         # TF
         self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=15))
@@ -679,7 +690,44 @@ class AutonomyNode(Node):
                 self.gate[k] = None if k == "last_residual" else 0
             self._live_pts_cache = (None, None, None)
 
+    AUTOSAVE_KEEP = 3
+
+    def _autosave_mapping(self) -> Optional[str]:
+        """Saves the live (unsaved) mapping before it is discarded by 'new mapping' or 'load map'.
+        Returns the saved name, or None when there was nothing worth saving."""
+        with self.lock:
+            grid, mode = self.grid, self.mode
+        if mode != "mapping" or grid is None:
+            return None
+        data, info = grid
+        area = float(np.count_nonzero((data >= 0) & (data < 50))) * info.resolution ** 2
+        if area < 1.0 or time.time() - self._last_mapping_save < 15.0:
+            return None  # too small to matter, or just saved by the user
+        name = time.strftime("שמירה אוטומטית %d.%m %H:%M")
+        try:
+            res = self.save_map(name)
+        except Exception as exc:
+            self._error(f"autosave: {exc}")
+            return None
+        if not res.get("ok"):
+            return None
+        autos = [d for d in MAPS_DIR.iterdir() if d.is_dir() and (d / "meta.json").exists()
+                 and json.loads((d / "meta.json").read_text(encoding="utf-8")).get("autosave")]
+        meta_path = MAPS_DIR / res["id"] / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["autosave"] = True
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        autos = sorted(autos, key=lambda d: d.stat().st_mtime, reverse=True)
+        for old in autos[self.AUTOSAVE_KEEP - 1:]:
+            if old.name != res["id"] and old.name != self.active_map:
+                shutil.rmtree(old, ignore_errors=True)
+                self._saved_cache.pop(old.name, None)
+        self._maps_cache = (0.0, [])
+        log(f"autosaved mapping as {res['id']} ({area:.1f} m2)")
+        return name
+
     def start_mapping(self, reset: bool) -> Dict[str, Any]:
+        autosaved = self._autosave_mapping() if reset else None
         self._stop_nav()
         self.procs.stop("loc", patterns=LOC_NODE_PATTERNS)
         if reset or not ProcessManager.any_running("slam_toolbox"):
@@ -699,7 +747,10 @@ class AutonomyNode(Node):
                 self._layers = None
         if not self.oak_wanted or not ProcessManager.any_running("__node:=oak"):
             threading.Thread(target=self.start_oak, daemon=True).start()
-        return {"ok": True, "message": "מיפוי חדש התחיל" if reset else "המיפוי ממשיך"}
+        msg = "מיפוי חדש התחיל" if reset else "המיפוי ממשיך"
+        if autosaved:
+            msg += f". המיפוי הקודם נשמר בשם '{autosaved}'"
+        return {"ok": True, "message": msg}
 
     def list_maps(self) -> List[Dict[str, Any]]:
         ts, cached = self._maps_cache
@@ -786,8 +837,22 @@ class AutonomyNode(Node):
                                  None if layers is None else layers.wall_mask, info, fl, "iso", 0.0, 640, 360, None)
         self._write_atomic(d / "preview_iso.jpg", jpg)
 
+    def _map_id_for(self, name: str) -> str:
+        """Saving under a name that already exists overwrites that map; otherwise a new ASCII id."""
+        name = name.strip()
+        if name:
+            for m in self.list_maps():
+                if m["name"] == name:
+                    return m["id"]
+        sid = ascii_id(name)
+        base, n = sid, 2
+        while (MAPS_DIR / sid).exists():
+            sid, n = f"{base}_{n}", n + 1
+        return sid
+
     def save_map(self, name: str) -> Dict[str, Any]:
-        sid = safe_name(name) or time.strftime("map_%Y%m%d_%H%M%S")
+        self._maps_cache = (0.0, [])
+        sid = self._map_id_for(name)
         with self.lock:
             grid, mode, active = self.grid, self.mode, self.active_map
             waypoints = list(self.waypoints)
@@ -817,6 +882,7 @@ class AutonomyNode(Node):
                 "resolution": info.resolution, "wall_height": WALL_HEIGHT}
         refine_files: List[Path] = []
         if mode == "mapping":
+            self._last_mapping_save = time.time()
             scene = self.scene
             with self._mesh_guard:
                 scene.remesh_all(self._suppress_fn(layers))
@@ -915,15 +981,25 @@ class AutonomyNode(Node):
         d = MAPS_DIR / safe_name(map_id)
         if not (d / "map.yaml").exists():
             return {"ok": False, "message": "המפה לא נמצאה"}
+        autosaved = self._autosave_mapping()
         sv = self._saved(d.name)
         meta = sv["meta"] if sv else {}
         grid = load_saved_grid(d)
+        # map_server gets an ASCII path (older maps may have Hebrew folder names)
+        stage = Path("/tmp/ugv_active_map")
+        stage.mkdir(parents=True, exist_ok=True)
+        yaml_txt = (d / "map.yaml").read_text(encoding="utf-8")
+        img = re.search(r"^image:\s*(.+)$", yaml_txt, flags=re.M)
+        img_name = img.group(1).strip() if img else "map.pgm"
+        shutil.copy2(d / img_name, stage / "map.pgm")
+        (stage / "map.yaml").write_text(re.sub(r"^image:.*$", "image: map.pgm", yaml_txt, flags=re.M),
+                                        encoding="utf-8")
 
         self._stop_nav()
         self.procs.stop("slam", patterns=["slam_toolbox"])
         self.procs.stop("loc", patterns=LOC_NODE_PATTERNS)
         self.procs.start("loc", "ros2 launch nav2_bringup localization_launch.py use_sim_time:=false "
-                                f"autostart:=true params_file:={NAV2_PARAMS} map:={d / 'map.yaml'}")
+                                f"autostart:=true params_file:={NAV2_PARAMS} map:={stage / 'map.yaml'}")
         self._reset_scene()  # the 3D model shown is the saved one (served from the map folder)
         with self.lock:
             self.mode = "localization"
@@ -938,8 +1014,11 @@ class AutonomyNode(Node):
             threading.Thread(target=self.start_oak, daemon=True).start()
         # AMCL needs a first guess: the place where mapping started (0,0,0) unless the user sets another
         threading.Thread(target=self._publish_initial_pose_when_ready, args=(0.0, 0.0, 0.0, 30.0), daemon=True).start()
-        return {"ok": True, "message": f"המפה '{meta.get('name', d.name)}' נטענה. הצב את הרובוט בנקודת ההתחלה של המיפוי, "
-                                       "או סמן את מיקומו על המפה ('קבע מיקום')."}
+        msg = (f"המפה '{meta.get('name', d.name)}' נטענה. הצב את הרובוט בנקודת ההתחלה של המיפוי, "
+               "או סמן את מיקומו על המפה ('קבע מיקום').")
+        if autosaved:
+            msg = f"המיפוי שלא נשמר נשמר אוטומטית בשם '{autosaved}'. " + msg
+        return {"ok": True, "message": msg}
 
     def _publish_initial_pose_when_ready(self, x: float, y: float, yaw: float, wait: float) -> None:
         deadline = time.time() + wait
@@ -1191,6 +1270,7 @@ class AutonomyNode(Node):
                 return
             blacklist: List[Tuple[float, float]] = []
             empty_rounds = 0
+            retried_blacklist = False
             while seq == self._nav_seq and time.time() < self.explore["deadline"]:
                 pose = self.robot_pose()
                 with self.lock:
@@ -1205,6 +1285,13 @@ class AutonomyNode(Node):
                 self._explore_set(frontiers=len(frontiers))
                 if not frontiers:
                     empty_rounds += 1
+                    if empty_rounds >= 3 and blacklist and not retried_blacklist:
+                        # goals often fail right after start (costmap not ready yet): retry them once
+                        log(f"explore: no new frontiers, retrying {len(blacklist)} skipped goals")
+                        blacklist.clear()
+                        retried_blacklist = True
+                        empty_rounds = 0
+                        continue
                     if empty_rounds >= 3:  # map stable and nothing left to explore
                         break
                     self._set_nav(state="navigating", message="מחפש אזורים לא ממופים...")

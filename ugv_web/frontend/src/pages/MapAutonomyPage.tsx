@@ -27,6 +27,9 @@ import {
   Video,
 } from 'lucide-react';
 import { CameraViewport } from '../components/cameras/CameraViewport';
+import { TurnScaleSlider } from '../components/controls/TurnScaleSlider';
+import { VirtualJoystick } from '../components/controls/VirtualJoystick';
+import { wsClient } from '../services/wsClient';
 import { CUT_HEIGHT, Full3DView, LidarRadar, Live3DView, Map2DView } from '../components/map/AutonomyViews';
 import { apiClient } from '../services/apiClient';
 import { autonomyStore, useAutonomyStore, type MapTool, type StageView } from '../stores/autonomyStore';
@@ -150,7 +153,7 @@ export const MapAutonomyPage: React.FC = () => {
   const newMapping = () =>
     uiStore.openConfirm({
       title: 'להתחיל מיפוי חדש?',
-      description: 'המפה הנוכחית שלא נשמרה (2D ותלת-ממד) תימחק. מפות שמורות לא מושפעות.',
+      description: 'מיפוי שעדיין לא נשמר יישמר אוטומטית ("שמירה אוטומטית") לפני שהמפה תתאפס. מפות שמורות לא מושפעות.',
       confirmLabel: 'התחל מיפוי חדש',
       danger: true,
       onConfirm: () => {
@@ -488,9 +491,43 @@ export const MapAutonomyPage: React.FC = () => {
             )}
           </section>
 
-          {/* 2. Autonomous exploration (self-mapping) */}
+          {/* 2. Manual mapping: drive with the joystick, slam_toolbox maps what the lidar sees */}
           <section className="field">
-            <span className="field__label">2. חקירה ומיפוי אוטומטי</span>
+            <span className="field__label">2. מיפוי ידני</span>
+            {mapMode !== 'mapping' ? (
+              <>
+                <p className="field__hint">נוהגים ברובוט בעצמכם והוא ממפה את מה שהוא רואה. בסוף שומרים את המפה בסעיף 1.</p>
+                <button type="button" className="btn btn--secondary btn--full" disabled={!connected || busy} onClick={newMapping}>
+                  <Navigation size={16} strokeWidth={1.75} />
+                  <span>התחל מיפוי ידני</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <p className="field__hint">
+                  סעו לאט לאורך הקירות, סובבו לאט (עוצמת סיבוב 15%-25%), וחזרו בסוף לנקודת ההתחלה כדי לסגור את המעגל. אחר כך
+                  שמרו את המפה בסעיף 1.
+                </p>
+                <div style={{ display: 'flex', justifyContent: 'center' }}>
+                  <VirtualJoystick
+                    label="ג'ויסטיק נהיגה למיפוי ידני"
+                    variant="drive"
+                    disabled={!connected || estopActive || exploring || navActive}
+                    onMove={(nx, ny) => wsClient.setDriveVector(ny, nx)}
+                    onRelease={() => wsClient.sendImmediateStop()}
+                  />
+                </div>
+                {(exploring || navActive) && (
+                  <p className="field__hint">הג'ויסטיק נעול בזמן חקירה או ניווט אוטומטיים. עצרו אותם קודם.</p>
+                )}
+                <TurnScaleSlider id="map-turn-scale" />
+              </>
+            )}
+          </section>
+
+          {/* 3. Autonomous exploration (self-mapping) */}
+          <section className="field">
+            <span className="field__label">3. חקירה ומיפוי אוטומטי</span>
             {status.explore?.active ? (
               <div className="card card--compact card--elevated" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -567,7 +604,7 @@ export const MapAutonomyPage: React.FC = () => {
 
           {/* 3. Navigation */}
           <section className="field">
-            <span className="field__label">3. ניווט לנקודות וסיור</span>
+            <span className="field__label">4. ניווט לנקודות וסיור</span>
             <div className="segmented segmented--full" role="radiogroup" aria-label="פעולת לחיצה על המפה">
               <button type="button" className={`segmented__btn ${tool === 'goal' ? 'segmented__btn--active' : ''}`} onClick={() => selectTool('goal')}>
                 <Flag size={15} strokeWidth={1.75} /> יעד
