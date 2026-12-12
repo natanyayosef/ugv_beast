@@ -150,12 +150,18 @@ local_costmap:
       resolution: 0.05
       # UGV Beast body is ~0.26 x 0.22 m; polygon footprint with ~2 cm margin
       footprint: "[[0.15, 0.13], [0.15, -0.13], [-0.15, -0.13], [-0.15, 0.13]]"
-      plugins: ["obstacle_layer", "inflation_layer"]
+      # Lidar and depth camera are in SEPARATE layers. In one 2D ObstacleLayer every lidar beam clears
+      # the cells it passes over, and the lidar (17.7 cm high) passes over chair bases, casters and low
+      # boxes that only the camera sees. So those obstacles existed only while the camera faced them:
+      # the robot turned toward its path, saw a chair base, the plan jumped elsewhere, the robot turned
+      # away, the lidar erased the chair, the old plan came back (screen recording 2026-12-12).
+      # In its own layer, a camera obstacle stays until the camera itself sees the spot free.
+      plugins: ["obstacle_layer", "camera_layer", "inflation_layer"]
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
         footprint_clearing_enabled: true
-        observation_sources: scan oak
+        observation_sources: scan
         scan:
           topic: /scan
           data_type: "LaserScan"
@@ -166,8 +172,13 @@ local_costmap:
           raytrace_min_range: 0.0
           obstacle_max_range: 5.0
           obstacle_min_range: 0.0
-        # OAK-D Lite depth (published by ugv_autonomy_node): sees obstacles above/below the lidar plane
-        # (table tops, low boxes) in the ~70 deg front field of view.
+      # OAK-D Lite depth (published by ugv_autonomy_node): sees obstacles above/below the lidar plane
+      # (table tops, chair bases, low boxes) in the ~70 deg front field of view, from ~0.35 m out.
+      camera_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: true
+        footprint_clearing_enabled: true
+        observation_sources: oak
         oak:
           topic: /oak/obstacle_points
           data_type: "PointCloud2"
@@ -198,14 +209,16 @@ global_costmap:
       footprint: "[[0.15, 0.13], [0.15, -0.13], [-0.15, -0.13], [-0.15, 0.13]]"
       resolution: 0.05
       track_unknown_space: true
-      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
+      # Lidar and camera in separate layers, for the reason given at local_costmap.
+      plugins: ["static_layer", "obstacle_layer", "camera_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: true
-      obstacle_layer:
+      camera_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
-        observation_sources: scan oak
+        footprint_clearing_enabled: true
+        observation_sources: oak
         oak:
           topic: /oak/obstacle_points
           data_type: "PointCloud2"
@@ -217,6 +230,10 @@ global_costmap:
           obstacle_min_range: 0.2
           raytrace_max_range: 3.0
           raytrace_min_range: 0.2
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: true
+        observation_sources: scan
         scan:
           topic: /scan
           data_type: "LaserScan"
