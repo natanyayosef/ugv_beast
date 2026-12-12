@@ -16,3 +16,21 @@ powershell -ExecutionPolicy Bypass -File .\install_autostart_windows.ps1
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall_autostart_windows.ps1
 ```
+
+## עוזר קולי באנגלית (`voice_assistant.py`)
+
+פקודות קוליות לרובוט ותשובה קולית, כולן באנגלית. המפרט המלא, רשימת הפקודות ואירועי Socket.IO נמצאים ב-[VOICE_COMMANDS.md](VOICE_COMMANDS.md).
+
+* **הפעלה:** בממשק ה-Web, בעמוד "מדיה ושמע" ← כרטיס "עוזר קולי" ← **`עוזר קולי פעיל`**. רק אז נטענים המודלים ל-GPU; כיבוי פורק אותם.
+* **דיבור:** לוחצים **`דבר`** (או על כפתור המיקרופון בסרגל העליון) ואומרים פקודה אחת למיקרופון של המחשב.
+* **השמעה:** התשובה מושמעת ברמקול הרובוט ובדפדפן של המפעיל. לכל אחד מהם יש כפתור השתקה נפרד, וההגדרות נשמרות בשרת.
+* **מודלים:**
+
+  | תפקיד | מודל |
+  |---|---|
+  | זיהוי דיבור | `openai/whisper-small.en` |
+  | הבנת הפקודה | `Qwen/Qwen2.5-1.5B-Instruct` |
+  | הקראה | Piper `en_US-lessac-medium` |
+
+  ההורדה הראשונה היא כ-4GB, ל-`.cache/hf` ול-`models/piper`. שתי התיקיות אינן נכנסות ל-git.
+* **בטיחות:** המילים `stop` / `halt` מזוהות ישירות, בלי מודל השפה, ועוצרות מיד. `emergency stop` נועל את ה-E-Stop. שחרור ה-E-Stop אפשרי רק מהממשק.

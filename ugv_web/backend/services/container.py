@@ -7,6 +7,7 @@ from services.discovery_beacon import DiscoveryBeacon
 from services.estop_service import EStopService
 from services.ros_link import RosLink
 from services.rpi_bridge import RpiBridge
+from services.voice_hub import VoiceHub
 
 
 class ServiceRegistry:
@@ -23,6 +24,8 @@ class ServiceRegistry:
         self.autonomy = AutonomyService(self.ros, self.estop)
         # Bottom camera: while ROS runs the OAK driver, frames come from ROS instead of direct depthai
         self.cameras.set_ros_oak_source(self.autonomy.ros_owns_oak, self.autonomy.oak_jpeg)
+        # English voice assistant: executes the tools picked by the PC worker (see ugv_ai_worker/VOICE_COMMANDS.md)
+        self.voice = VoiceHub(self)
 
 
 registry = ServiceRegistry()

@@ -288,3 +288,26 @@ export interface ToastItem {
   actionLabel?: string;
   actionRoute?: RouteId;
 }
+
+/** English voice assistant (spec: ugv_ai_worker/VOICE_COMMANDS.md) */
+export type VoiceWorkerState = 'off' | 'loading' | 'ready' | 'listening' | 'thinking' | 'speaking' | 'error';
+
+export interface VoiceStatus {
+  enabled: boolean;
+  mute_robot: boolean;
+  mute_browser: boolean;
+  worker_connected: boolean;
+  state: VoiceWorkerState;
+  detail: string;
+  last_transcript: string;
+  last_reply: string;
+  last_ts: number;
+}
+
+export interface VoiceReply {
+  text: string;
+  transcript: string;
+  ts: number;
+  /** WAV audio, only when the operator browser is not muted */
+  wav_b64?: string;
+}

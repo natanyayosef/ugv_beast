@@ -15,6 +15,7 @@ import { autonomyStore } from './stores/autonomyStore';
 import { cameraStore } from './stores/cameraStore';
 import { telemetryStore } from './stores/telemetryStore';
 import { uiStore, useUiStore } from './stores/uiStore';
+import { voiceStore } from './stores/voiceStore';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -49,6 +50,9 @@ export const App: React.FC = () => {
       if (payload.autonomy) {
         autonomyStore.updateStatus(payload.autonomy);
       }
+      if (payload.voice) {
+        voiceStore.update(payload.voice);
+      }
     });
 
     const unsubCams = wsClient.onCamerasUpdated((cameras) => {
@@ -61,6 +65,20 @@ export const App: React.FC = () => {
 
     const unsubAiDetections = wsClient.onAiDetections((detections) => {
       cameraStore.updateAiDetections(detections);
+    });
+
+    const unsubVoiceStatus = wsClient.onVoiceStatus((voice) => {
+      voiceStore.update(voice);
+    });
+
+    // Spoken reply of the voice assistant: show it, and play it unless the operator browser is muted
+    const unsubVoiceReply = wsClient.onVoiceReply((reply) => {
+      uiStore.addToast({ kind: 'info', message: `🎙 "${reply.transcript}" — ${reply.text}` });
+      if (reply.wav_b64 && !voiceStore.getState().mute_browser) {
+        new Audio(`data:audio/wav;base64,${reply.wav_b64}`).play().catch(() => {
+          // Autoplay blocked until the operator interacts with the page once
+        });
+      }
     });
 
     const unsubSafety = wsClient.onSafetyEvent((evt) => {
@@ -83,6 +101,8 @@ export const App: React.FC = () => {
       unsubCams();
       unsubAiStatus();
       unsubAiDetections();
+      unsubVoiceStatus();
+      unsubVoiceReply();
       unsubSafety();
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);
     };

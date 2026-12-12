@@ -21,6 +21,7 @@ import { wsClient } from '../../services/wsClient';
 import { useAutonomyStore } from '../../stores/autonomyStore';
 import { useTelemetryStore } from '../../stores/telemetryStore';
 import { uiStore, useUiStore } from '../../stores/uiStore';
+import { VoiceTalkButton } from '../voice/VoicePanel';
 
 export const TopStatusBar: React.FC = () => {
   const { wsConnected, telemetry, estop } = useTelemetryStore();
@@ -134,6 +135,8 @@ export const TopStatusBar: React.FC = () => {
 
       {/* End (Left in RTL — Spatially isolated per Fitts's Law): Theme Switch + Global E-Stop */}
       <div className="topbar-group">
+        <VoiceTalkButton />
+
         <button
           type="button"
           className="btn btn--secondary btn--icon"

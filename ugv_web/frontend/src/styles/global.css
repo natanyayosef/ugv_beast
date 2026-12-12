@@ -1165,3 +1165,13 @@ h1, h2, h3, h4, p {
   gap: var(--ref-space-3);
   color: var(--sys-text-secondary);
 }
+
+/* Generic busy spinner (voice assistant) */
+.spin {
+  animation: camera-restart-spin 0.9s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none;
+  }
+}

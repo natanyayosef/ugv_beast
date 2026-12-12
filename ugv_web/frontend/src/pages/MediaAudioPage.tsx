@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../services/apiClient';
 import { uiStore } from '../stores/uiStore';
+import { VoicePanel } from '../components/voice/VoicePanel';
 import type { AudioFileItem, MediaItem } from '../types/robot';
 
 export const MediaAudioPage: React.FC = () => {
@@ -491,8 +492,12 @@ export const MediaAudioPage: React.FC = () => {
             )}
           </section>
 
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', alignSelf: 'start' }}>
+          {/* English voice assistant (PC worker: Whisper + Qwen + Piper) */}
+          <VoicePanel />
+
           {/* Text-to-Speech (TTS) Card */}
-          <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: '16px', alignSelf: 'start' }}>
+          <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
             <h2 className="type-subtitle" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <MessageSquare size={20} strokeWidth={1.75} color="var(--sys-action)" />
               <span>הקראת טקסט ברובוט (TTS)</span>
@@ -525,6 +530,7 @@ export const MediaAudioPage: React.FC = () => {
               </button>
             </form>
           </section>
+          </div>
         </div>
       )}
 

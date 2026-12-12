@@ -19,6 +19,8 @@ import type {
   HeadLightMode,
   SpeedMode,
   TelemetrySnapshot,
+  VoiceReply,
+  VoiceStatus,
 } from '../types/robot';
 
 export function triggerHaptic(kind: 'estop' | 'mission_done' | 'critical_alert'): void {
@@ -38,6 +40,7 @@ export interface SnapshotPayload {
   cameras: CamerasStatus;
   ai?: AiStatus;
   autonomy?: AutonomyStatus;
+  voice?: VoiceStatus;
 }
 
 type Listener<T> = (data: T) => void;
@@ -63,6 +66,8 @@ class RobotWsClient {
   private camerasListeners = new Set<Listener<CamerasStatus>>();
   private aiStatusListeners = new Set<Listener<AiStatus>>();
   private aiDetectionsListeners = new Set<Listener<AiDetectionsPayload>>();
+  private voiceStatusListeners = new Set<Listener<VoiceStatus>>();
+  private voiceReplyListeners = new Set<Listener<VoiceReply>>();
 
   connect(): void {
     if (this.socket) return;
@@ -123,6 +128,14 @@ class RobotWsClient {
       this.aiDetectionsListeners.forEach((cb) => cb(payload));
     });
 
+    this.socket.on('voice_status', (status: VoiceStatus) => {
+      this.voiceStatusListeners.forEach((cb) => cb(status));
+    });
+
+    this.socket.on('voice_reply', (reply: VoiceReply) => {
+      this.voiceReplyListeners.forEach((cb) => cb(reply));
+    });
+
     // Fail-safe auto-stop when tab loses visibility or window blurs (UX §6.3)
     if (typeof window !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
@@ -181,6 +194,31 @@ class RobotWsClient {
   onAiDetections(cb: Listener<AiDetectionsPayload>): () => void {
     this.aiDetectionsListeners.add(cb);
     return () => this.aiDetectionsListeners.delete(cb);
+  }
+
+  onVoiceStatus(cb: Listener<VoiceStatus>): () => void {
+    this.voiceStatusListeners.add(cb);
+    return () => this.voiceStatusListeners.delete(cb);
+  }
+
+  onVoiceReply(cb: Listener<VoiceReply>): () => void {
+    this.voiceReplyListeners.add(cb);
+    return () => this.voiceReplyListeners.delete(cb);
+  }
+
+  /** Voice settings are stored on the robot server and apply to every connected client */
+  setVoiceSettings(patch: Partial<Pick<VoiceStatus, 'enabled' | 'mute_robot' | 'mute_browser'>>): void {
+    this.socket?.emit('voice_settings_set', patch);
+  }
+
+  /** Asks the PC AI service to record one utterance from the PC microphone */
+  async voiceListen(): Promise<{ ok: boolean; message?: string }> {
+    if (!this.socket?.connected) return { ok: false, message: 'אין חיבור לרובוט' };
+    try {
+      return await this.socket.timeout(4000).emitWithAck('voice_listen', {});
+    } catch {
+      return { ok: false, message: 'השרת לא הגיב' };
+    }
   }
 
   /**
