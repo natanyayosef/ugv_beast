@@ -2,6 +2,7 @@
 Unified Socket.IO real-time hub for low-latency driving, gimbal, E-Stop, 4Hz telemetry,
 and Offboard AI DetectionHub synchronization.
 """
+import threading
 import time
 from typing import Any, Dict
 
@@ -49,6 +50,16 @@ def register_ws_handlers(socketio: SocketIO) -> None:
             "voice": registry.voice.get_status(),
         }
 
+    voice_status_lock = threading.Lock()
+
+    def _broadcast_voice_status() -> Dict[str, Any]:
+        """Reads and sends voice_status in one step. Handlers run in parallel threads: a status read early
+        and sent late (e.g. 'speaking' after the worker already reported 'ready') would stick in the UI."""
+        with voice_status_lock:
+            status = registry.voice.get_status()
+            socketio.emit("voice_status", status)
+        return status
+
     def _telemetry_broadcast_loop() -> None:
         tick = 0
         while True:
@@ -90,7 +101,7 @@ def register_ws_handlers(socketio: SocketIO) -> None:
             socketio.emit("ai_status", _build_ai_status_packet())
             socketio.emit("ai_detections", empty_detections_payload(registry.detections.ai_camera))
             socketio.emit("cameras_updated", _build_cameras_with_ai())
-            socketio.emit("voice_status", registry.voice.get_status())
+            _broadcast_voice_status()
 
     @socketio.on("drive")
     def handle_drive(payload: Any):
@@ -221,7 +232,7 @@ def register_ws_handlers(socketio: SocketIO) -> None:
         ai_pkt = _build_ai_status_packet()
         socketio.emit("ai_status", ai_pkt)
         socketio.emit("cameras_updated", _build_cameras_with_ai())
-        socketio.emit("voice_status", registry.voice.get_status())
+        _broadcast_voice_status()
         return ai_pkt
 
     @socketio.on("ai_worker_state")
@@ -249,9 +260,8 @@ def register_ws_handlers(socketio: SocketIO) -> None:
     @socketio.on("voice_settings_set")
     def handle_voice_settings_set(payload: Any = None):
         data = payload if isinstance(payload, dict) else {}
-        status = registry.voice.update_settings(data)
-        socketio.emit("voice_status", status)
-        return status
+        registry.voice.update_settings(data)
+        return _broadcast_voice_status()
 
     @socketio.on("voice_listen")
     def handle_voice_listen(_payload: Any = None):
@@ -268,11 +278,10 @@ def register_ws_handlers(socketio: SocketIO) -> None:
     @socketio.on("voice_state")
     def handle_voice_state(payload: Any = None):
         data = payload if isinstance(payload, dict) else {}
-        status = registry.voice.set_worker_state(
+        registry.voice.set_worker_state(
             str(data.get("state") or "error"), str(data.get("detail") or ""), data.get("transcript")
         )
-        socketio.emit("voice_status", status)
-        return status
+        return _broadcast_voice_status()
 
     @socketio.on("voice_command")
     def handle_voice_command(payload: Any = None):
@@ -302,7 +311,7 @@ def register_ws_handlers(socketio: SocketIO) -> None:
         if not settings["mute_browser"] and wav_b64:
             reply["wav_b64"] = wav_b64
         socketio.emit("voice_reply", reply, include_self=False)
-        socketio.emit("voice_status", settings)
+        _broadcast_voice_status()  # fresh read: the worker's 'ready' may have arrived while the reply played
         return {"ok": True}
 
     @socketio.on("ai_detections_push")
