@@ -1038,6 +1038,33 @@ class AutonomyNode(Node):
         for _ in range(3):
             self.set_initial_pose(x, y, yaw)
             time.sleep(0.5)
+        # AMCL ignores an initial pose until it is active ("not yet in the active state"), and on
+        # 2026-12-12 it stayed inactive after a lifecycle reply timed out: the UI only said "מאתחל...".
+        # Keep sending the pose while AMCL gives no map->odom, and say so if it never comes up.
+        with self.lock:
+            my_map = self.active_map
+        end = time.time() + 45.0
+        while time.time() < end:
+            with self.lock:
+                if self.mode != "localization" or self.active_map != my_map:
+                    return  # the user switched mode or map meanwhile
+            if self._amcl_publishing():
+                return
+            self.set_initial_pose(x, y, yaw)
+            time.sleep(3.0)
+        if not self._amcl_publishing():
+            self._error("AMCL gave no pose 45 s after loading the map")
+            self._set_nav(state="failed", message="המיקום במפה (AMCL) לא עלה. הפעל מחדש את ROS (עמוד המערכת) "
+                                                  "וטען את המפה שוב.")
+
+    def _amcl_publishing(self, max_age: float = 3.0) -> bool:
+        """True when AMCL publishes a fresh map->odom (a cached transform from SLAM does not count)."""
+        try:
+            tf = self.tf_buffer.lookup_transform("map", "odom", Time())
+        except Exception:
+            return False
+        age = (self.get_clock().now() - Time.from_msg(tf.header.stamp)).nanoseconds * 1e-9
+        return age < max_age  # AMCL stamps it slightly ahead (transform_tolerance), so age may be < 0
 
     def set_initial_pose(self, x: float, y: float, yaw: float) -> Dict[str, Any]:
         msg = PoseWithCovarianceStamped()
